@@ -26,9 +26,9 @@ final class PersistenceFormatTests: XCTestCase {
         ]
     }
 
-    func testStorageCRC32CheckValues() {
-        XCTAssertEqual(StorageCRC32.checksum(Array("123456789".utf8)), 0xCBF4_3926)
-        XCTAssertEqual(StorageCRC32.checksum([UInt8]()), 0)
+    func testCRC32CheckValues() {
+        XCTAssertEqual(CRC32.checksum(Array("123456789".utf8)), 0xCBF4_3926)
+        XCTAssertEqual(CRC32.checksum([UInt8]()), 0)
     }
 
     func testEntriesRoundTrip() throws {
@@ -155,7 +155,7 @@ final class PersistenceFormatTests: XCTestCase {
         var bytes: [UInt8] = [0xE5, 0xB1, kind]
         bytes += (0 ..< 4).map { UInt8(truncatingIfNeeded: length >> (8 * $0)) }
         bytes += body
-        let crc = StorageCRC32.checksum(bytes[2...])
+        let crc = CRC32.checksum(bytes[2...])
         bytes += (0 ..< 4).map { UInt8(truncatingIfNeeded: crc >> (8 * $0)) }
         return bytes
     }

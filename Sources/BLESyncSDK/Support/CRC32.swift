@@ -1,12 +1,13 @@
 //
-//  StorageCRC32.swift
+//  CRC32.swift
 //  BLESyncSDK
 //
 //  Created by Devang on 05/12/26.
 //
 
-/// CRC-32/ISO-HDLC for the SDK's own storage log. Not the device wire-protocol CRC.
-enum StorageCRC32 {
+/// CRC-32/ISO-HDLC, used by the storage log and the simulator-only reference wire format.
+/// The real device CRC is not yet specified.
+enum CRC32 {
     private static let table: [UInt32] = (0 ..< 256).map { index in
         var value = UInt32(index)
         for _ in 0 ..< 8 {

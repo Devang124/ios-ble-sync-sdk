@@ -9,7 +9,7 @@ import Foundation
 
 /// Storage log encoding. Little-endian.
 /// File:  "BLSL" | version u16 | reserved u16
-/// Entry: magic u16 | kind u8 | length u32 | body | crc32 u32 (StorageCRC32 over kind, length, body)
+/// Entry: magic u16 | kind u8 | length u32 | body | crc32 u32 (CRC32 over kind, length, body)
 enum LogFormat {
     static let fileHeader: [UInt8] = [0x42, 0x4C, 0x53, 0x4C, 0x01, 0x00, 0x00, 0x00]
     static let entryMagic: UInt16 = 0xB1E5
@@ -80,7 +80,7 @@ enum LogFormat {
         frame.append(kind.rawValue)
         frame.append(UInt32(body.bytes.count))
         frame.bytes += body.bytes
-        frame.append(StorageCRC32.checksum(frame.bytes[2...]))
+        frame.append(CRC32.checksum(frame.bytes[2...]))
         return frame.bytes
     }
 
@@ -105,7 +105,7 @@ enum LogFormat {
         guard end <= bytes.count else { return .incomplete }
 
         var trailer = ByteReader(bytes[bodyEnd ..< end])
-        guard trailer.uint32() == StorageCRC32.checksum(bytes[(offset + 2) ..< bodyEnd]),
+        guard trailer.uint32() == CRC32.checksum(bytes[(offset + 2) ..< bodyEnd]),
               let entry = decodeBody(kind: kind, body: bytes[bodyStart ..< bodyEnd]) else { return .corrupted }
         return .entry(entry, end: end)
     }
@@ -176,81 +176,9 @@ enum LogFormat {
     }
 }
 
-private struct ByteWriter {
-    var bytes: [UInt8] = []
-
-    mutating func append<Value: FixedWidthInteger>(_ value: Value) {
-        withUnsafeBytes(of: value.littleEndian) { bytes.append(contentsOf: $0) }
-    }
-
-    mutating func appendShort(_ data: Data) throws {
-        guard data.count <= UInt16.max else { throw StoreError.entryTooLarge }
-        append(UInt16(data.count))
-        bytes.append(contentsOf: data)
-    }
-
-    mutating func appendOptional(_ data: Data?) throws {
-        if let data {
-            append(UInt8(1))
-            try appendShort(data)
-        } else {
-            append(UInt8(0))
-        }
-    }
-
-    mutating func appendLong(_ data: Data) throws {
-        guard data.count <= UInt32.max else { throw StoreError.entryTooLarge }
-        append(UInt32(data.count))
-        bytes.append(contentsOf: data)
-    }
-}
-
-private struct ByteReader {
-    private var remaining: ArraySlice<UInt8>
-
-    init(_ bytes: ArraySlice<UInt8>) {
-        remaining = bytes
-    }
-
-    var isAtEnd: Bool { remaining.isEmpty }
-
-    mutating func uint8() -> UInt8? { integer() }
-    mutating func uint16() -> UInt16? { integer() }
-    mutating func uint32() -> UInt32? { integer() }
-    mutating func uint64() -> UInt64? { integer() }
-
+private extension ByteReader {
     mutating func position() -> StorePosition? {
         guard let value = uint64(), value > 0 else { return nil }
         return StorePosition(rawValue: value)
-    }
-
-    mutating func shortBytes() -> Data? {
-        guard let count = uint16() else { return nil }
-        return take(Int(count)).map { Data($0) }
-    }
-
-    /// `.some(nil)` for an absent value, `nil` for malformed input.
-    mutating func optionalShortBytes() -> Data?? {
-        switch uint8() {
-        case 0: return .some(nil)
-        case 1: return shortBytes().map { .some($0) }
-        default: return nil
-        }
-    }
-
-    mutating func longBytes() -> Data? {
-        guard let count = uint32() else { return nil }
-        return take(Int(count)).map { Data($0) }
-    }
-
-    private mutating func integer<Value: FixedWidthInteger>() -> Value? {
-        guard let bytes = take(MemoryLayout<Value>.size) else { return nil }
-        return bytes.enumerated().reduce(Value.zero) { $0 | Value($1.element) << (8 * $1.offset) }
-    }
-
-    private mutating func take(_ count: Int) -> ArraySlice<UInt8>? {
-        guard remaining.count >= count else { return nil }
-        defer { remaining = remaining.dropFirst(count) }
-        return remaining.prefix(count)
     }
 }

@@ -110,7 +110,7 @@ final class FileRecordStoreRecoveryTests: XCTestCase {
 
         let unknownKind: [UInt8] = {
             var frame: [UInt8] = [0xE5, 0xB1, 0x09, 0, 0, 0, 0]
-            let crc = StorageCRC32.checksum(frame[2...])
+            let crc = CRC32.checksum(frame[2...])
             frame += (0 ..< 4).map { UInt8(truncatingIfNeeded: crc >> (8 * $0)) }
             return frame
         }()
