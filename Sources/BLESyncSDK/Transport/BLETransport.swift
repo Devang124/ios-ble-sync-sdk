@@ -1,0 +1,44 @@
+//
+//  BLETransport.swift
+//  BLESyncSDK
+//
+//  Created by Devang on 05/12/26.
+//
+
+import Foundation
+
+/// Hardware-independent BLE link. Implementations: CoreBluetooth (production) and the simulator.
+/// One active connection at a time. Streams finish only with `TransportError`.
+protocol BLETransport: Sendable {
+    /// Scans while the stream is consumed. Finishing or cancelling iteration stops the scan.
+    /// Starting a new discovery finishes the previous discovery stream normally.
+    func discoverDevices() -> AsyncThrowingStream<BLEDevice, Error>
+
+    /// Returns when the link is ready, with the notification stream for this connection.
+    /// The stream ends normally after `disconnect()` and throws `.connectionLost` on unexpected loss.
+    /// Cancelling the stream's consumer does not disconnect; the caller must call `disconnect()`.
+    func connect(to device: BLEDevice) async throws -> AsyncThrowingStream<TransportNotification, Error>
+
+    /// Hands bytes to the link. Success does not mean the peripheral received or processed them.
+    func send(_ data: Data) async throws
+
+    /// Ends the current connection or connection attempt. Idempotent.
+    func disconnect() async
+}
+
+struct TransportNotification: Sendable, Equatable {
+    let data: Data
+    /// Notifications of this connection discarded by the transport's bounded buffer since the
+    /// previously delivered one. Drops after the last delivered notification are not observable here.
+    /// Not device-side record loss, and never used for correctness decisions.
+    let droppedBefore: Int
+}
+
+enum TransportError: Error, Equatable, Sendable {
+    case bluetoothUnavailable(SyncError.BluetoothUnavailableReason)
+    case alreadyConnected
+    case notConnected
+    case connectionFailed
+    case connectionLost
+    case disconnectRequested
+}
