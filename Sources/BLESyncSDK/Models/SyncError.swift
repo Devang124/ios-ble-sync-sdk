@@ -12,6 +12,10 @@ public enum SyncError: Error, Equatable, Sendable {
     case persistenceFailed
     case consumerAlreadyActive
     case invalidProcessedItem
+    /// The storage directory belongs to a different device.
+    case deviceMismatch
+    /// `maxPendingItems` is below 1, or `storageDirectory` is not a file URL.
+    case invalidConfiguration
 
     public enum BluetoothUnavailableReason: Equatable, Sendable {
         case poweredOff

@@ -73,6 +73,7 @@ final class ItemDeliveryTests: XCTestCase {
             _ = try await first.next()
         }
 
+        await store.simulateTermination()
         var reopened = ItemDelivery(store: FileRecordStore(directory: directory)).items.makeAsyncIterator()
         let item = try await reopened.next()
         XCTAssertEqual(item?.content, .record(wireRecord(1)))
@@ -95,6 +96,7 @@ final class ItemDeliveryTests: XCTestCase {
         let checkpoint = try await store.recover().processedThrough
         XCTAssertEqual(checkpoint, position(3))
 
+        await store.simulateTermination()
         var reopened = ItemDelivery(store: FileRecordStore(directory: directory)).items.makeAsyncIterator()
         let next = try await reopened.next()
         XCTAssertEqual(next?.content, .record(wireRecord(4)))
@@ -520,6 +522,7 @@ final class ItemDeliveryTests: XCTestCase {
             XCTAssertEqual(delivered, [1, 2, 3, 4, 5])
         }
 
+        await file.simulateTermination()
         var reopened = ItemDelivery(store: FileRecordStore(directory: directory)).items.makeAsyncIterator()
         let next = try await reopened.next()
         XCTAssertEqual(next?.content, .record(wireRecord(4)))

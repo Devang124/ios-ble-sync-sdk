@@ -38,6 +38,8 @@ struct CommitReceipt: Sendable, Equatable {
 enum StoreError: Error, Equatable, Sendable {
     case notRecovered
     case unavailable
+    /// Another store holds the directory.
+    case locked
     case corrupted
     case entryTooLarge
     case positionOverflow

@@ -162,7 +162,9 @@ final class FileRecordStoreRecoveryTests: XCTestCase {
         let durableBeforeSync = await store.durableProcessedThrough
         XCTAssertNil(durableBeforeSync)
 
-        let reopenedBeforeSync = FileRecordStore(directory: directory)
+        let copy = try self.directory()
+        try writeLog(try logBytes(in: directory), in: copy)
+        let reopenedBeforeSync = FileRecordStore(directory: copy)
         let actual2 = try await reopenedBeforeSync.recover().processedThrough
         XCTAssertEqual(actual2, position(2))
         let durableAfterRecovery = await reopenedBeforeSync.durableProcessedThrough

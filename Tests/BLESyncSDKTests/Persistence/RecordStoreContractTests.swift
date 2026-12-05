@@ -300,7 +300,10 @@ final class FileRecordStoreContractTests: RecordStoreContractTests {
     override func makeOpener() throws -> StoreOpener {
         let directory = try makeTemporaryDirectory()
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
-        return { _ in FileRecordStore(directory: directory) }
+        return { previous in
+            await (previous as? FileRecordStore)?.simulateTermination()
+            return FileRecordStore(directory: directory)
+        }
     }
 }
 

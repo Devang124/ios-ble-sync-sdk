@@ -11,6 +11,13 @@ public struct SyncItems: AsyncSequence, Sendable {
     public typealias Element = SyncItem
 
     let delivery: ItemDelivery
+    /// Runs after each successful `markProcessed(through:)`.
+    let onProcessed: @Sendable () async -> Void
+
+    init(delivery: ItemDelivery, onProcessed: @escaping @Sendable () async -> Void = {}) {
+        self.delivery = delivery
+        self.onProcessed = onProcessed
+    }
 
     public func makeAsyncIterator() -> Iterator {
         Iterator(delivery: delivery)
@@ -24,6 +31,7 @@ public struct SyncItems: AsyncSequence, Sendable {
     /// can lose a checkpoint the store has not yet synchronized, and those items are then delivered again.
     public func markProcessed(through item: SyncItem) async throws {
         try await delivery.markProcessed(through: item)
+        await onProcessed()
     }
 
     public struct Iterator: AsyncIteratorProtocol {

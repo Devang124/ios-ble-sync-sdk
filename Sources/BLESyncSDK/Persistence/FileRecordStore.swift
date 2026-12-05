@@ -28,9 +28,12 @@ enum FaultAction: Sendable, Equatable {
 /// Append-only log store. A batch counts only once its commit marker is written and synchronized.
 /// Compaction rewrites the log into `temporaryFileName` and renames it over `fileName`;
 /// `fileName` is always the source of truth and a leftover temporary file is only ever deleted.
+/// From its first `recover()` until it is deallocated, the store holds an exclusive lock on
+/// `lockFileName`, a separate file that is never replaced or deleted, so one directory has one store.
 actor FileRecordStore: RecordStore {
     static let fileName = "records.log"
     static let temporaryFileName = "records.log.compacting"
+    static let lockFileName = "store.lock"
 
     private enum Phase {
         case notRecovered
@@ -53,6 +56,7 @@ actor FileRecordStore: RecordStore {
     private let faultHook: (@Sendable (FileOperation) -> FaultAction)?
 
     private var phase = Phase.notRecovered
+    private var lockDescriptor: Int32 = -1
     private var descriptor: Int32 = -1
     private var logicalEnd = 0
     private var entryOffsets: [Int] = []
@@ -78,7 +82,39 @@ actor FileRecordStore: RecordStore {
         if descriptor >= 0 {
             close(descriptor)
         }
+        if lockDescriptor >= 0 {
+            close(lockDescriptor)
+        }
     }
+
+    /// Opens `lockFileName` in `directory` and takes its exclusive lock, which lasts until the returned
+    /// descriptor is closed. Throws `StoreError.locked` if another descriptor holds it.
+    static func acquireLock(in directory: URL) throws -> Int32 {
+        let fd = open(directory.appendingPathComponent(lockFileName).path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw StoreError.io(errno: errno) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            let code = errno
+            close(fd)
+            throw code == EWOULDBLOCK ? StoreError.locked : StoreError.io(errno: code)
+        }
+        return fd
+    }
+
+    #if DEBUG
+    /// For tests that reopen a directory: closes the store's files, and so releases its lock, as process
+    /// termination would. The store is unavailable afterwards.
+    func simulateTermination() {
+        if descriptor >= 0 {
+            close(descriptor)
+            descriptor = -1
+        }
+        if lockDescriptor >= 0 {
+            close(lockDescriptor)
+            lockDescriptor = -1
+        }
+        phase = .unavailable
+    }
+    #endif
 
     /// Highest processed position covered by a successful synchronization.
     var durableProcessedThrough: StorePosition? { Self.position(durableProcessed) }
@@ -88,6 +124,9 @@ actor FileRecordStore: RecordStore {
         case .ready: return state
         case .unavailable: throw StoreError.unavailable
         case .notRecovered: break
+        }
+        if lockDescriptor < 0 {
+            lockDescriptor = try Self.acquireLock(in: directory)
         }
 
         guard FileManager.default.fileExists(atPath: logPath) || !FileManager.default.fileExists(atPath: temporaryPath) else {

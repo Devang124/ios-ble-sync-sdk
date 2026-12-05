@@ -110,6 +110,7 @@ final class FileRecordStoreCompactionTests: XCTestCase {
         try await store.markProcessed(through: position(2))
         try await store.compact()
 
+        await store.simulateTermination()
         let reopened = FileRecordStore(directory: directory)
         let state = try await reopened.recover()
         XCTAssertEqual(state, StoreState(deviceCursor: nil, processedThrough: position(2), nextPosition: position(4), pendingCount: 1))
@@ -315,6 +316,7 @@ final class FileRecordStoreCompactionTests: XCTestCase {
         let receipt = try await store.commit([.record(makeRecord(4))], deviceCursor: nil)
         XCTAssertEqual(receipt.lastPosition, position(4), file: file, line: line)
         try await store.compact()
+        await store.simulateTermination()
         let state = try await FileRecordStore(directory: directory).recover()
         XCTAssertEqual(state, StoreState(deviceCursor: cursorB, processedThrough: position(2), nextPosition: position(5), pendingCount: 2), file: file, line: line)
     }
@@ -341,6 +343,7 @@ final class FileRecordStoreCompactionTests: XCTestCase {
         let receipt = try await store.commit([.record(makeRecord(4))], deviceCursor: nil)
         XCTAssertEqual(receipt.lastPosition, position(4))
 
+        await store.simulateTermination()
         let reopened = FileRecordStore(directory: directory)
         _ = try await reopened.recover()
         XCTAssertFalse(temporaryLogExists(in: directory))
@@ -362,6 +365,7 @@ final class FileRecordStoreCompactionTests: XCTestCase {
 
         try await store.compact()
         XCTAssertFalse(temporaryLogExists(in: directory))
+        await store.simulateTermination()
         let compactedState = try await FileRecordStore(directory: directory).recover()
         XCTAssertEqual(compactedState, preparedState)
     }
@@ -381,6 +385,7 @@ final class FileRecordStoreCompactionTests: XCTestCase {
         await assertThrows(.unavailable) { try await store.compact() }
         XCTAssertFalse(temporaryLogExists(in: directory))
 
+        await store.simulateTermination()
         let reopened = FileRecordStore(directory: directory)
         let state = try await reopened.recover()
         XCTAssertEqual(state, preparedState)

@@ -22,7 +22,11 @@ final class FileRecordStoreFaultTests: XCTestCase {
         return directory
     }
 
-    private func reopenedContents(_ directory: URL) async throws -> (state: StoreState, records: [SyncItem.Content]) {
+    private func reopenedContents(
+        _ directory: URL,
+        after previous: FileRecordStore
+    ) async throws -> (state: StoreState, records: [SyncItem.Content]) {
+        await previous.simulateTermination()
         let store = FileRecordStore(directory: directory)
         let state = try await store.recover()
         return (state, try await store.entries(after: nil, limit: 100).map(\.content))
@@ -38,7 +42,7 @@ final class FileRecordStoreFaultTests: XCTestCase {
 
         let receipt = try await store.commit([.record(makeRecord(3))], deviceCursor: cursor)
         XCTAssertEqual(receipt.lastPosition, position(3))
-        let reopened = try await reopenedContents(directory)
+        let reopened = try await reopenedContents(directory, after: store)
         XCTAssertEqual(reopened.state.deviceCursor, cursor)
         XCTAssertEqual(reopened.records.last, .record(makeRecord(3)))
     }
@@ -52,7 +56,7 @@ final class FileRecordStoreFaultTests: XCTestCase {
         _ = try await store.recover()
 
         _ = try await store.commit([.record(makeRecord(3))], deviceCursor: nil)
-        let actual = try await reopenedContents(directory).records.count
+        let actual = try await reopenedContents(directory, after: store).records.count
         XCTAssertEqual(actual, 3)
     }
 
@@ -71,7 +75,7 @@ final class FileRecordStoreFaultTests: XCTestCase {
 
         let receipt = try await store.commit([.record(makeRecord(3))], deviceCursor: cursor)
         XCTAssertEqual(receipt.lastPosition, position(3))
-        let reopened = try await reopenedContents(directory)
+        let reopened = try await reopenedContents(directory, after: store)
         XCTAssertEqual(reopened.state.nextPosition, position(4))
         XCTAssertEqual(reopened.state.deviceCursor, cursor)
     }
@@ -90,7 +94,7 @@ final class FileRecordStoreFaultTests: XCTestCase {
         await assertThrows(.unavailable) { _ = try await store.entries(after: nil, limit: 1) }
         await assertThrows(.unavailable) { try await store.markProcessed(through: position(1)) }
 
-        let reopened = try await reopenedContents(directory)
+        let reopened = try await reopenedContents(directory, after: store)
         XCTAssertEqual(reopened.state.nextPosition, position(3))
     }
 
@@ -104,7 +108,7 @@ final class FileRecordStoreFaultTests: XCTestCase {
         await assertThrows(.io(errno: EIO)) { _ = try await store.commit([.record(makeRecord(3))], deviceCursor: self.cursor) }
         await assertThrows(.unavailable) { _ = try await store.commit([.record(makeRecord(3))], deviceCursor: self.cursor) }
 
-        let reopened = try await reopenedContents(directory)
+        let reopened = try await reopenedContents(directory, after: store)
         XCTAssertEqual(reopened.state.deviceCursor, cursor)
         XCTAssertEqual(reopened.records.last, .record(makeRecord(3)))
     }
@@ -174,7 +178,7 @@ final class FileRecordStoreFaultTests: XCTestCase {
         XCTAssertNil(actual1)
 
         try await store.markProcessed(through: position(2))
-        let actual2 = try await reopenedContents(directory).state.processedThrough
+        let actual2 = try await reopenedContents(directory, after: store).state.processedThrough
         XCTAssertEqual(actual2, position(2))
     }
 }

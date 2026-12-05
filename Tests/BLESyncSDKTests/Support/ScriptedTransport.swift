@@ -33,9 +33,15 @@ actor ScriptedTransport: BLETransport {
     private var pendingConnect: CheckedContinuation<Void, Error>?
     private var dropped = 0
     private let bufferLimit: Int
+    private var discovered: [BLEDevice] = []
+    private var discoveryError: TransportError?
+    /// Yields each time a discovery stream ends, which stops its scan.
+    nonisolated let scanStops: AsyncStream<Void>
+    private let scanStopContinuation: AsyncStream<Void>.Continuation
 
     init(bufferLimit: Int = 64) {
         self.bufferLimit = bufferLimit
+        (scanStops, scanStopContinuation) = AsyncStream.makeStream()
     }
 
     var sends: [DeviceCommand] {
@@ -89,8 +95,26 @@ actor ScriptedTransport: BLETransport {
         continuation = nil
     }
 
+    /// Devices the next scans report, then `error` if given; without one the scan stays open.
+    func scriptDiscovery(_ devices: [BLEDevice], then error: TransportError? = nil) {
+        discovered = devices
+        discoveryError = error
+    }
+
     nonisolated func discoverDevices() -> AsyncThrowingStream<BLEDevice, Error> {
-        AsyncThrowingStream { $0.finish() }
+        AsyncThrowingStream { continuation in
+            continuation.onTermination = { [scanStopContinuation] _ in scanStopContinuation.yield() }
+            Task { await self.scan(into: continuation) }
+        }
+    }
+
+    private func scan(into continuation: AsyncThrowingStream<BLEDevice, Error>.Continuation) {
+        for device in discovered {
+            continuation.yield(device)
+        }
+        if let discoveryError {
+            continuation.finish(throwing: discoveryError)
+        }
     }
 
     func connect(to device: BLEDevice) async throws -> AsyncThrowingStream<TransportNotification, Error> {
