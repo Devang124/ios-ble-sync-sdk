@@ -17,6 +17,11 @@ protocol BLETransport: Sendable {
     /// Returns when the link is ready, with the notification stream for this connection.
     /// The stream ends normally after `disconnect()` and throws `.connectionLost` on unexpected loss.
     /// Cancelling the stream's consumer does not disconnect; the caller must call `disconnect()`.
+    ///
+    /// Buffering must be bounded: the stream holds at most a fixed, implementation-chosen number of
+    /// notifications (`.bufferingOldest`). A notification arriving while the buffer is full is
+    /// discarded and counted; the count is attached to the next buffered notification as
+    /// `droppedBefore` and then reset. This reports link-side overflow only, never device data loss.
     func connect(to device: BLEDevice) async throws -> AsyncThrowingStream<TransportNotification, Error>
 
     /// Hands bytes to the link. Success does not mean the peripheral received or processed them.

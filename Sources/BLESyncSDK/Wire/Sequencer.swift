@@ -46,4 +46,13 @@ struct Sequencer {
         lastSequence = sequence
         return .accept
     }
+
+    /// Moves the baseline past sequences the device reported lost. Only for the active boot, only
+    /// strictly forward from an existing baseline; anything else is rejected and changes nothing.
+    mutating func markLost(through position: WirePosition) -> Bool {
+        guard let activeBoot, position.bootID == activeBoot,
+              let last = lastSequence, position.sequence > last else { return false }
+        lastSequence = position.sequence
+        return true
+    }
 }

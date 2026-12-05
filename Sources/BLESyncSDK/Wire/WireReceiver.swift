@@ -28,6 +28,11 @@ struct WireReceiver {
         reassembler.reset()
     }
 
+    /// See `Sequencer.markLost(through:)`.
+    mutating func markLost(through position: WirePosition) -> Bool {
+        sequencer.markLost(through: position)
+    }
+
     mutating func receive(_ notification: TransportNotification) -> [WireEvent] {
         var events: [WireEvent] = []
         if notification.droppedBefore > 0 {

@@ -38,6 +38,10 @@ func statusFrame(boot: UInt8, available: ClosedRange<UInt32>? = nil) -> Data {
     ReferenceWireFormat.encodeStatus(DeviceStatus(bootID: bootID(boot), available: available))!
 }
 
+func wireCursor(_ sequence: UInt32, boot: UInt8 = 1) -> Data {
+    ReferenceWireFormat.cursor(for: WirePosition(bootID: bootID(boot), sequence: sequence))!
+}
+
 func notification(_ data: Data, droppedBefore: Int = 0) -> TransportNotification {
     TransportNotification(data: data, droppedBefore: droppedBefore)
 }

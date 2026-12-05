@@ -73,4 +73,57 @@ final class SequencerTests: XCTestCase {
         _ = sequencer.confirmBoot(bootID(1))
         XCTAssertEqual(classify(&sequencer, [.max, 0]), [.duplicate, .reject(.sequenceExhausted)])
     }
+
+    // MARK: - Device-reported loss
+
+    private func established(at sequence: UInt32?, boot: UInt8 = 1) -> Sequencer {
+        var sequencer = Sequencer(durablePosition: sequence.map { WirePosition(bootID: bootID(boot), sequence: $0) })
+        _ = sequencer.confirmBoot(bootID(boot))
+        return sequencer
+    }
+
+    private func lost(_ sequence: UInt32, boot: UInt8 = 1) -> WirePosition {
+        WirePosition(bootID: bootID(boot), sequence: sequence)
+    }
+
+    func testMarkLostMovesTheBaselineForward() {
+        var sequencer = established(at: 10)
+        XCTAssertTrue(sequencer.markLost(through: lost(14)))
+        XCTAssertEqual(sequencer.lastSequence, 14)
+        XCTAssertEqual(classify(&sequencer, [12, 14, 16, 15]), [.duplicate, .duplicate, .reject(.sequenceGap), .accept])
+        XCTAssertEqual(sequencer.durablePosition, lost(10))
+    }
+
+    func testMarkLostRejectsAnythingButForwardInTheActiveBoot() {
+        var withoutBoot = Sequencer(durablePosition: lost(10))
+        XCTAssertFalse(withoutBoot.markLost(through: lost(14)))
+        XCTAssertNil(withoutBoot.activeBoot)
+        XCTAssertNil(withoutBoot.lastSequence)
+
+        var withoutBaseline = established(at: nil)
+        XCTAssertFalse(withoutBaseline.markLost(through: lost(14)))
+        XCTAssertNil(withoutBaseline.lastSequence)
+
+        var sequencer = established(at: 10)
+        for position in [lost(14, boot: 2), lost(10), lost(9), lost(0)] {
+            XCTAssertFalse(sequencer.markLost(through: position))
+            XCTAssertEqual(sequencer.lastSequence, 10)
+            XCTAssertEqual(sequencer.activeBoot, bootID(1))
+        }
+        XCTAssertEqual(classify(&sequencer, [11]), [.accept])
+    }
+
+    func testMarkLostNeverWraps() {
+        var sequencer = established(at: .max - 1)
+        XCTAssertTrue(sequencer.markLost(through: lost(.max)))
+        XCTAssertEqual(sequencer.lastSequence, .max)
+        XCTAssertEqual(classify(&sequencer, [.max, 0]), [.duplicate, .reject(.sequenceExhausted)])
+
+        var exhausted = established(at: .max)
+        for sequence: UInt32 in [0, 1, .max - 1, .max] {
+            XCTAssertFalse(exhausted.markLost(through: lost(sequence)))
+            XCTAssertEqual(exhausted.lastSequence, .max)
+        }
+        XCTAssertEqual(classify(&exhausted, [0]), [.reject(.sequenceExhausted)])
+    }
 }

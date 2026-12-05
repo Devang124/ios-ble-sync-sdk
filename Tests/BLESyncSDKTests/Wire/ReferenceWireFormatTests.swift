@@ -212,6 +212,83 @@ final class ReferenceWireFormatTests: XCTestCase {
         XCTAssertNil(ReferenceWireFormat.sequence(of: RecordID(rawValue: Data([1, 2]))))
     }
 
+    func testRecordCursorUsesTheRecordsBootAndSequence() {
+        XCTAssertEqual(ReferenceWireFormat.cursor(for: wireRecord(7, boot: 3)), wireCursor(7, boot: 3))
+        let foreign = BLERecord(id: BLERecord.ID(bootID: bootID(1), recordID: RecordID(rawValue: Data([1, 2]))),
+                                timestamp: Date(), type: RecordType(rawValue: Data([7])), payload: Data())
+        XCTAssertNil(ReferenceWireFormat.cursor(for: foreign))
+    }
+
+    // MARK: - Resume rules
+
+    /// By default the durable position is a received record, as after a record commit.
+    private func plan(_ durable: Data?, boot: UInt8 = 1, _ available: ClosedRange<UInt32>?,
+                      record: BLERecord.ID?? = .none) -> ReferenceWireFormat.ResumePlan {
+        let received = durable.flatMap(ReferenceWireFormat.position(fromCursor:)).map {
+            BLERecord.ID(bootID: $0.bootID, recordID: ReferenceWireFormat.recordID($0.sequence))
+        }
+        return ReferenceWireFormat.resumePlan(durableCursor: durable, durableRecord: record ?? received,
+                                              status: DeviceStatus(bootID: bootID(boot), available: available))
+    }
+
+    private func loss(after last: UInt32?, through: UInt32, boot: UInt8 = 1) -> ReferenceWireFormat.ResumePlan {
+        let report = DataLossReport(lastRecordBeforeLoss: last.map { wireRecord($0, boot: boot).id })
+        return .recordLoss(report, cursor: wireCursor(through, boot: boot),
+                           through: WirePosition(bootID: bootID(boot), sequence: through))
+    }
+
+    func testWithoutADurableCursorForTheBootEverythingIsRequested() {
+        XCTAssertEqual(plan(nil, nil), .requestAll)
+        XCTAssertEqual(plan(nil, 5 ... 9), .requestAll)
+        XCTAssertEqual(plan(Data([0xFF]), 5 ... 9), .requestAll)
+        XCTAssertEqual(plan(wireCursor(10), boot: 2, nil), .requestAll)
+        XCTAssertEqual(plan(wireCursor(10), boot: 2, 0 ... 3), .requestAll)
+        XCTAssertEqual(plan(wireCursor(10), boot: 2, 50 ... 60), .requestAll)
+    }
+
+    func testSameBootContinuesUnlessTheDeviceShowsAGap() {
+        let durable = wireCursor(10)
+        XCTAssertEqual(plan(durable, nil), .continueBoot(cursor: durable))
+        XCTAssertEqual(plan(durable, 3 ... 20), .continueBoot(cursor: durable))
+        XCTAssertEqual(plan(durable, 10 ... 20), .continueBoot(cursor: durable))
+        XCTAssertEqual(plan(durable, 11 ... 20), .continueBoot(cursor: durable))
+        XCTAssertEqual(plan(durable, 12 ... 20), loss(after: 10, through: 11))
+        XCTAssertEqual(plan(durable, 30 ... 30), loss(after: 10, through: 29))
+    }
+
+    func testResumePlanAtSequenceBoundaries() {
+        XCTAssertEqual(plan(wireCursor(0), .max ... .max), loss(after: 0, through: .max - 1))
+        XCTAssertEqual(plan(wireCursor(.max - 2), .max ... .max), loss(after: .max - 2, through: .max - 1))
+        XCTAssertEqual(plan(wireCursor(.max - 1), .max ... .max), .continueBoot(cursor: wireCursor(.max - 1)))
+        XCTAssertEqual(plan(wireCursor(.max), .max ... .max), .continueBoot(cursor: wireCursor(.max)))
+        XCTAssertEqual(plan(wireCursor(.max), 0 ... 5), .continueBoot(cursor: wireCursor(.max)))
+    }
+
+    func testLossReportNamesOnlyTheReceivedRecordAtTheDurablePosition() {
+        let durable = wireCursor(10)
+        XCTAssertEqual(plan(durable, 12 ... 20), loss(after: 10, through: 11))
+        XCTAssertEqual(plan(durable, 12 ... 20, record: .some(nil)), loss(after: nil, through: 11))
+        XCTAssertEqual(plan(durable, 12 ... 20, record: wireRecord(9).id), loss(after: nil, through: 11))
+        XCTAssertEqual(plan(durable, 12 ... 20, record: wireRecord(10, boot: 2).id), loss(after: nil, through: 11))
+        XCTAssertEqual(plan(durable, 12 ... 20, record: makeRecord(10).id), loss(after: nil, through: 11))
+    }
+
+    func testConsecutiveLossRangesDoNotNameAnUnreceivedRecord() {
+        let first = plan(wireCursor(10), 15 ... 20)
+        XCTAssertEqual(first, loss(after: 10, through: 14))
+        guard case let .recordLoss(_, cursor, _) = first else { return XCTFail("expected a loss") }
+        XCTAssertEqual(plan(cursor, 30 ... 40, record: .some(nil)), loss(after: nil, through: 29))
+    }
+
+    func testFaultResumeCursorOnlyForTheActiveBoot() {
+        let durable = wireCursor(10)
+        XCTAssertEqual(ReferenceWireFormat.resumeCursor(durableCursor: durable, activeBoot: bootID(1)), durable)
+        XCTAssertNil(ReferenceWireFormat.resumeCursor(durableCursor: durable, activeBoot: bootID(2)))
+        XCTAssertNil(ReferenceWireFormat.resumeCursor(durableCursor: durable, activeBoot: nil))
+        XCTAssertNil(ReferenceWireFormat.resumeCursor(durableCursor: nil, activeBoot: bootID(1)))
+        XCTAssertNil(ReferenceWireFormat.resumeCursor(durableCursor: Data([0xFF]), activeBoot: bootID(1)))
+    }
+
     // MARK: - Robustness
 
     func testSeededRandomInputNeverTraps() {

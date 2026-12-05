@@ -192,7 +192,48 @@ enum ReferenceWireFormat {
         return reader.isAtEnd ? command : nil
     }
 
+    // MARK: - Resume rules
+
+    /// What to send after a status, under reference rules: a cursor is only ever sent to the boot
+    /// it belongs to, and loss is reported only when the device's own range shows it.
+    enum ResumePlan: Equatable, Sendable {
+        /// ACK and RESUME from the durable cursor.
+        case continueBoot(cursor: Data)
+        /// Commit the loss marker with `cursor`, move the receiver past `through`, then ACK and RESUME.
+        case recordLoss(DataLossReport, cursor: Data, through: WirePosition)
+        /// No durable cursor for this boot: RESUME(nil) without an ACK.
+        case requestAll
+    }
+
+    /// `durableRecord` is the received record whose commit set `durableCursor`, if known. A durable
+    /// position can also be the end of an earlier reported loss, so the loss report names a record only
+    /// when `durableRecord` sits exactly at the durable position; otherwise `lastRecordBeforeLoss` is nil.
+    static func resumePlan(durableCursor: Data?, durableRecord: BLERecord.ID?, status: DeviceStatus) -> ResumePlan {
+        guard let durable = durableCursor.flatMap(position(fromCursor:)), durable.bootID == status.bootID,
+              let durableCursor else { return .requestAll }
+        guard let lowest = status.available?.lowerBound, lowest > durable.sequence,
+              lowest - durable.sequence > 1 else { return .continueBoot(cursor: durableCursor) }
+        let through = WirePosition(bootID: durable.bootID, sequence: lowest - 1)
+        guard let cursor = cursor(for: through) else { return .requestAll }
+        let lastRecord = durableRecord.flatMap {
+            $0.bootID == durable.bootID && sequence(of: $0.recordID) == durable.sequence ? $0 : nil
+        }
+        return .recordLoss(DataLossReport(lastRecordBeforeLoss: lastRecord), cursor: cursor, through: through)
+    }
+
+    /// The cursor for a RESUME after a wire fault: the durable cursor only if it belongs to the active boot.
+    static func resumeCursor(durableCursor: Data?, activeBoot: BootID?) -> Data? {
+        guard let durableCursor, let durable = position(fromCursor: durableCursor),
+              durable.bootID == activeBoot else { return nil }
+        return durableCursor
+    }
+
     // MARK: - Cursor and identifiers
+
+    static func cursor(for record: BLERecord) -> Data? {
+        guard let sequence = sequence(of: record.id.recordID) else { return nil }
+        return cursor(for: WirePosition(bootID: record.id.bootID, sequence: sequence))
+    }
 
     static func cursor(for position: WirePosition) -> Data? {
         var writer = ByteWriter()
