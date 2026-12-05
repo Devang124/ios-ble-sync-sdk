@@ -204,6 +204,27 @@ final class SyncEngineTests: XCTestCase {
         ])
     }
 
+    func testItemsCommittedHookFollowsEachCommitThatAddsItems() async throws {
+        let timelines = Timelines()
+        let transport = ScriptedTransport()
+        let h = try await Harness(seed: [wireRecord(5)], transport: transport, onItemsCommitted: {
+            await timelines.append(await transport.events)
+        })
+        _ = try await h.inner.commit([.record(wireRecord(6))], deviceCursor: nil)
+        await h.transport.respond(answersStatus(available: 6 ... 9))
+        await h.startSyncing()
+        await h.push(wireRecord(6))
+        await h.push(wireRecord(7))
+        await waitUntil { await h.transport.sends.contains(.ack(cursor: wireCursor(7))) }
+
+        let events = await h.transport.events
+        XCTAssertEqual(events.filter { $0 == .commit }.count, 2)
+        let atHook = await timelines.values
+        XCTAssertEqual(atHook.count, 1)
+        XCTAssertEqual(atHook.first?.last, .commit)
+        XCTAssertFalse(atHook.first?.contains(.send(.ack(cursor: wireCursor(7)))) ?? true)
+    }
+
     // MARK: - Reconnect
 
     func testConnectionLossReconnectsFromTheAdvancedCursor() async throws {
@@ -467,7 +488,7 @@ private let handshakeTimeout: UInt64 = 999_000_000_000
 
 private struct Harness: Sendable {
     let device = BLEDevice(id: UUID(uuidString: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E")!, name: nil)
-    let transport = ScriptedTransport()
+    let transport: ScriptedTransport
     let inner = InMemoryRecordStore()
     let sleeper = ManualSleeper()
     let log = RecordingLogSink()
@@ -475,7 +496,13 @@ private struct Harness: Sendable {
     let commitGate = Gate()
     let engine: SyncEngine
 
-    init(seed: [BLERecord] = [], configure: (inout SyncEngine.Configuration) -> Void = { _ in }) async throws {
+    init(
+        seed: [BLERecord] = [],
+        transport: ScriptedTransport = ScriptedTransport(),
+        configure: (inout SyncEngine.Configuration) -> Void = { _ in },
+        onItemsCommitted: @escaping @Sendable () async -> Void = {}
+    ) async throws {
+        self.transport = transport
         _ = try await inner.recover()
         for record in seed {
             _ = try await inner.commit([.record(record)], deviceCursor: ReferenceWireFormat.cursor(for: record))
@@ -485,7 +512,8 @@ private struct Harness: Sendable {
         configuration.reconnectPolicy = ReconnectPolicy(baseDelayNanoseconds: 100, maxDelayNanoseconds: 1_000, maxAttempts: 3)
         configure(&configuration)
         let store = RecordingStore(inner: inner, transport: transport, recoveries: recoveries, commitGate: commitGate)
-        engine = SyncEngine(transport: transport, store: store, sleeper: sleeper, log: log, configuration: configuration)
+        engine = SyncEngine(transport: transport, store: store, sleeper: sleeper, log: log,
+                            configuration: configuration, onItemsCommitted: onItemsCommitted)
     }
 
     /// Starts the engine and waits until it has answered the first status with a RESUME.
@@ -543,6 +571,14 @@ private struct RecordingStore: RecordStore {
 
     func compact() async throws {
         try await inner.compact()
+    }
+}
+
+private actor Timelines {
+    private(set) var values: [[ScriptedTransport.Event]] = []
+
+    func append(_ timeline: [ScriptedTransport.Event]) {
+        values.append(timeline)
     }
 }
 

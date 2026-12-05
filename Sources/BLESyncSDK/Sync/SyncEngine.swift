@@ -40,6 +40,7 @@ actor SyncEngine {
     private let sleeper: Sleeper
     private let log: LogSink
     private let configuration: Configuration
+    private let onItemsCommitted: @Sendable () async -> Void
 
     private var device: BLEDevice?
     private var runTask: Task<Void, Never>?
@@ -55,12 +56,21 @@ actor SyncEngine {
     private var resyncOutstanding = false
     private var faultsWithoutProgress = 0
 
-    init(transport: BLETransport, store: RecordStore, sleeper: Sleeper, log: LogSink, configuration: Configuration = Configuration()) {
+    /// `onItemsCommitted` runs after each successful commit that added a record or loss marker.
+    init(
+        transport: BLETransport,
+        store: RecordStore,
+        sleeper: Sleeper,
+        log: LogSink,
+        configuration: Configuration = Configuration(),
+        onItemsCommitted: @escaping @Sendable () async -> Void = {}
+    ) {
         self.transport = transport
         self.store = store
         self.sleeper = sleeper
         self.log = log
         self.configuration = configuration
+        self.onItemsCommitted = onItemsCommitted
         (states, stateContinuation) = AsyncStream.makeStream(of: SyncState.self, bufferingPolicy: .bufferingNewest(1))
     }
 
@@ -302,6 +312,9 @@ actor SyncEngine {
                 durableRecord = nil
             }
             log.log(.debug, .persistence, "committed", [LogField(key: "pending", value: .int(receipt.pendingCount))])
+            if receipt.lastPosition != nil {
+                await onItemsCommitted()
+            }
             return receipt
         } catch {
             log.log(.error, .persistence, "commit_failed", [])
