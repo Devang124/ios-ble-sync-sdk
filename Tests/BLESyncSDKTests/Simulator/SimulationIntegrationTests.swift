@@ -185,6 +185,76 @@ final class SimulationIntegrationTests: XCTestCase {
         try await h.finish()
     }
 
+    // MARK: - Overwrites while connected
+
+    /// Records the device already streamed are overwritten before their ACK. The phone received them, so
+    /// no loss is reported, and the ACK past the overwrite clears it.
+    func testAnOverwriteOfStreamedRecordsReportsNoLoss() async throws {
+        let h = try SimulationHarness(simulation: capacity(5))
+        let first = await h.generate(3)
+        await h.start()
+        await syncAll(h, records(first))
+        let streamed = await h.generate(8)
+        let overwritten = await h.transport.device.overwrittenThrough(for: first[0].id.bootID)
+        XCTAssertEqual(overwritten, 6)
+        await syncAll(h, records(first + streamed))
+        let cleared = await h.transport.device.status
+        XCTAssertNil(cleared.overwrittenThrough)
+        try await h.finish()
+    }
+
+    /// The link stays up but loses every frame while the device overwrites records the phone never got.
+    /// The next status poll reports the overwrite: one loss marker, committed before the ACK that clears
+    /// it, then the records that survived.
+    func testAnOverwriteWhileConnectedIsReportedOnceBeforeItsAck() async throws {
+        let h = try SimulationHarness(simulation: capacity(5))
+        let first = await h.generate(3)
+        await h.start()
+        await syncAll(h, records(first))
+        await h.transport.blockFrames(true)
+        let unseen = await h.generate(8)
+        let connected = await h.transport.isConnected
+        XCTAssertTrue(connected)
+        await h.transport.blockFrames(false)
+        let boot = first[0].id.bootID
+        let reported = await h.transport.device.overwrittenThrough(for: boot)
+        XCTAssertEqual(reported, 6)
+
+        let marker = SyncItem.Content.recordsLost(DataLossReport(lastRecordBeforeLoss: first[2].id))
+        await syncAll(h, records(first) + [marker] + records(Array(unseen[3...])))
+        let clearingAck = DeviceCommand.ack(cursor: try XCTUnwrap(ReferenceWireFormat.cursor(for: WirePosition(bootID: boot, sequence: 6))))
+        let commands = await h.transport.commands
+        XCTAssertEqual(commands.filter { $0 == clearingAck }.count, 1)
+        let cleared = await h.transport.device.overwrittenThrough(for: boot)
+        XCTAssertNil(cleared)
+        try await h.finish()
+    }
+
+    /// While connected and losing every frame, boot 1's unacknowledged records are overwritten by boot 2's,
+    /// and boot 2 overwrites its own first record. Each boot reports its overwrite once, oldest boot first.
+    func testOverwritesAcrossARebootWhileConnectedAreReportedPerBoot() async throws {
+        let h = try SimulationHarness(simulation: capacity(5))
+        let first = await h.generate(2)
+        await h.start()
+        await syncAll(h, records(first))
+        await h.transport.blockFrames(true)
+        let unseen = await h.generate(3)
+        await h.transport.reboot()
+        await h.run { await h.transport.isConnected }
+        let next = await h.generate(6)
+        let connected = await h.transport.isConnected
+        XCTAssertTrue(connected)
+        let device = await h.transport.device
+        XCTAssertEqual(device.overwrittenThrough(for: first[0].id.bootID), 5)
+        XCTAssertEqual(device.overwrittenThrough(for: next[0].id.bootID), 1)
+        XCTAssertEqual(device.overwrittenRecords, (unseen + [next[0]]).map(\.id))
+        await h.transport.blockFrames(false)
+
+        let markers = [first[1].id, nil].map { SyncItem.Content.recordsLost(DataLossReport(lastRecordBeforeLoss: $0)) }
+        await syncAll(h, records(first) + markers + records(Array(next[1...])))
+        try await h.finish()
+    }
+
     /// After a reinstall the device holds only records the earlier install never received.
     func testAReinstallAfterAcknowledgedRecordsReportsNoLoss() async throws {
         let h = try SimulationHarness()

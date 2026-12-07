@@ -15,12 +15,13 @@ final class SimulatedTransportTests: XCTestCase {
         faults: FaultConfiguration = FaultConfiguration(),
         payloadLength: ClosedRange<Int> = 1 ... 64,
         bufferLimit: Int = 64,
+        logLimit: Int? = nil,
         sleeper: VirtualSleeper = VirtualSleeper()
     ) throws -> SimulatedTransport {
         var configuration = SimulationConfiguration()
         configuration.payloadLength = payloadLength
         let device = try XCTUnwrap(SimulatedDevice(configuration: configuration, seed: seed))
-        return try XCTUnwrap(SimulatedTransport(device: device, faults: faults, seed: seed, sleeper: sleeper, bufferLimit: bufferLimit))
+        return try XCTUnwrap(SimulatedTransport(device: device, faults: faults, seed: seed, sleeper: sleeper, bufferLimit: bufferLimit, logLimit: logLimit))
     }
 
     private func command(_ command: DeviceCommand) -> Data {
@@ -129,6 +130,79 @@ final class SimulatedTransportTests: XCTestCase {
         XCTAssertEqual(rejected, [Data([1, 0x7F]), Data([9, 0x81])])
     }
 
+    func testBoundedLogsKeepTheLatestEntriesAndCountEverything() async throws {
+        var faults = FaultConfiguration()
+        faults.commandDrop = 1
+        let transport = try makeTransport(faults: faults, logLimit: 2)
+        _ = try await transport.connect(to: transport.peripheral)
+        let sent: [DeviceCommand] = [.statusRequest, .resume(after: nil), .statusRequest]
+        for command in sent {
+            try await transport.send(self.command(command))
+        }
+        for byte: UInt8 in [0x7D, 0x7E, 0x7F] {
+            try await transport.send(Data([byte]))
+        }
+        let commands = await transport.commands
+        let dropped = await transport.droppedCommands
+        let rejected = await transport.rejectedWrites
+        XCTAssertEqual(commands, Array(sent.suffix(2)))
+        XCTAssertEqual(dropped, Array(sent.suffix(2)))
+        XCTAssertEqual(rejected, [Data([0x7E]), Data([0x7F])])
+        let totals = await [transport.commandTotal, transport.droppedCommandTotal, transport.rejectedWriteTotal]
+        XCTAssertEqual(totals, [3, 3, 3])
+    }
+
+    /// A buffer of one record makes the transport forget transmission counts after three records; a buffer
+    /// of 100 never does. Both must send the same frames, including the repeat of a record still held.
+    func testForgettingFreedRecordsChangesNoFaultDecision() async throws {
+        var faults = FaultConfiguration()
+        faults.chunkLength = 13 ... 40
+        var frames: [[Data]] = []
+        for capacity in [1, 100] {
+            var configuration = SimulationConfiguration()
+            configuration.payloadLength = 64 ... 64
+            configuration.bufferCapacity = capacity
+            let device = try XCTUnwrap(SimulatedDevice(configuration: configuration, seed: 1))
+            let transport = try XCTUnwrap(SimulatedTransport(device: device, faults: faults, seed: 1, sleeper: VirtualSleeper()))
+            let stream = try await transport.connect(to: transport.peripheral)
+            for _ in 0 ..< 2 {
+                let record = await transport.generate(1)[0]
+                try await transport.send(command(.resume(after: nil)))
+                try await transport.send(command(.ack(cursor: ReferenceWireFormat.cursor(for: record)!)))
+            }
+            _ = await transport.generate(1)
+            try await transport.send(command(.resume(after: nil)))
+            await transport.disconnect()
+            let first = try await untilEnd(of: stream, "frames").elements
+            let again = try await transport.connect(to: transport.peripheral)
+            try await transport.send(command(.resume(after: nil)))
+            await transport.disconnect()
+            let second = try await untilEnd(of: again, "repeated frames").elements
+            frames.append((first + second).map(\.data))
+        }
+        XCTAssertEqual(frames[0], frames[1])
+        XCTAssertGreaterThan(frames[0].count, 3)
+    }
+
+    /// Blocked frames are lost with the link still up; commands still reach the device.
+    func testBlockedFramesAreLostWhileTheLinkStaysUp() async throws {
+        let transport = try makeTransport()
+        let records = await transport.generate(2)
+        let stream = try await transport.connect(to: transport.peripheral)
+        await transport.blockFrames(true)
+        try await transport.send(command(.resume(after: nil)))
+        try await transport.send(command(.ack(cursor: ReferenceWireFormat.cursor(for: records[0])!)))
+        let connected = await transport.isConnected
+        XCTAssertTrue(connected)
+        await transport.blockFrames(false)
+        try await transport.send(command(.statusRequest))
+        await transport.disconnect()
+        let result = try await untilEnd(of: stream, "frames")
+        let device = await transport.device
+        XCTAssertEqual(result.elements.map(\.data), [ReferenceWireFormat.encodeStatus(device.status)!])
+        XCTAssertEqual(device.heldRecords, [records[1]])
+    }
+
     func testAnInvalidConfigurationIsRejected() throws {
         let device = try XCTUnwrap(SimulatedDevice(configuration: SimulationConfiguration(), seed: 1))
         var tooWide = FaultConfiguration()
@@ -141,6 +215,7 @@ final class SimulatedTransportTests: XCTestCase {
             XCTAssertNil(SimulatedTransport(device: device, faults: faults, seed: 1, sleeper: VirtualSleeper()))
         }
         XCTAssertNil(SimulatedTransport(device: device, seed: 1, sleeper: VirtualSleeper(), bufferLimit: 0))
+        XCTAssertNil(SimulatedTransport(device: device, seed: 1, sleeper: VirtualSleeper(), logLimit: 0))
         var widest = FaultConfiguration()
         widest.chunkLength = 13 ... 236
         XCTAssertNotNil(SimulatedTransport(device: device, faults: widest, seed: 1, sleeper: VirtualSleeper()))

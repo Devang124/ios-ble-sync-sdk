@@ -29,6 +29,7 @@ package actor SimulatedTransport: BLETransport {
     private let seed: UInt64
     private let sleeper: VirtualSleeper
     private let bufferLimit: Int
+    private let logLimit: Int?
     private let onCommand: (@Sendable (DeviceCommand) -> Void)?
 
     private var continuation: AsyncThrowingStream<TransportNotification, Error>.Continuation?
@@ -40,24 +41,33 @@ package actor SimulatedTransport: BLETransport {
     private var statusCount: UInt64 = 0
     private var commandCount: UInt64 = 0
     private var connectCount: UInt64 = 0
+    private var framesBlocked = false
 
-    /// Every command written while connected, in order, including dropped ones.
+    /// Commands written while connected, in order, including dropped ones. The latest `logLimit` only.
     package private(set) var commands: [DeviceCommand] = []
-    /// Commands the link accepted that never reached the device (`FaultConfiguration.commandDrop`).
+    /// Commands the link accepted that never reached the device (`FaultConfiguration.commandDrop`). The
+    /// latest `logLimit` only.
     package private(set) var droppedCommands: [DeviceCommand] = []
     /// Writes that are not reference commands. The link accepts them and the device never acts on them.
+    /// The latest `logLimit` only.
     package private(set) var rejectedWrites: [Data] = []
+    /// Counts of everything the three logs above have held.
+    package private(set) var commandTotal = 0
+    package private(set) var droppedCommandTotal = 0
+    package private(set) var rejectedWriteTotal = 0
 
-    /// `onCommand` sees each decoded command as it is written, before the device or a fault does. Returns
-    /// nil if `bufferLimit` is below 1, a delay range starts below 0, or a fragment of `faults.chunkLength`
-    /// does not fit a reference frame or the device's largest record needs more fragments than
-    /// `WireLimits.reference` accepts.
+    /// `onCommand` sees each decoded command as it is written, before the device or a fault does. A nil
+    /// `logLimit` keeps every entry of the command logs. Returns nil if `bufferLimit` or `logLimit` is
+    /// below 1, a delay range starts below 0, or a fragment of `faults.chunkLength` does not fit a
+    /// reference frame or the device's largest record needs more fragments than `WireLimits.reference`
+    /// accepts.
     package init?(
         device: SimulatedDevice,
         faults: FaultConfiguration = FaultConfiguration(),
         seed: UInt64,
         sleeper: VirtualSleeper,
         bufferLimit: Int = 64,
+        logLimit: Int? = nil,
         onCommand: (@Sendable (DeviceCommand) -> Void)? = nil
     ) {
         let limits = WireLimits.reference
@@ -68,7 +78,7 @@ package actor SimulatedTransport: BLETransport {
             payload: Data(count: device.configuration.payloadLength.upperBound)
         )
         let widest = RecordFragment(sequence: 1, index: 0, count: 1, chunk: [UInt8](repeating: 0, count: faults.chunkLength.upperBound))
-        guard bufferLimit >= 1, faults.chunkLength.lowerBound >= 1, faults.delayNanoseconds.lowerBound >= 0,
+        guard bufferLimit >= 1, logLimit.map({ $0 >= 1 }) ?? true, faults.chunkLength.lowerBound >= 1, faults.delayNanoseconds.lowerBound >= 0,
               let frame = ReferenceWireFormat.encodeFragment(widest), frame.count <= limits.maxFrameLength,
               let frames = ReferenceWireFormat.recordFrames(for: largest, chunkLength: faults.chunkLength.lowerBound),
               frames.count <= limits.maxFragmentCount else { return nil }
@@ -82,6 +92,7 @@ package actor SimulatedTransport: BLETransport {
         self.seed = seed
         self.sleeper = sleeper
         self.bufferLimit = bufferLimit
+        self.logLimit = logLimit
         self.onCommand = onCommand
     }
 
@@ -115,18 +126,22 @@ package actor SimulatedTransport: BLETransport {
         let now = await sleeper.now
         guard continuation != nil else { throw TransportError.notConnected }
         guard let command = ReferenceWireFormat.decodeCommand(data) else {
-            rejectedWrites.append(data)
+            append(data, to: &rejectedWrites)
+            rejectedWriteTotal += 1
             return
         }
-        commands.append(command)
+        append(command, to: &commands)
+        commandTotal += 1
         onCommand?(command)
         commandCount += 1
         var random = FaultConfiguration.random(seed, 3, commandCount)
         guard !random.chance(faults.commandDrop) else {
-            droppedCommands.append(command)
+            append(command, to: &droppedCommands)
+            droppedCommandTotal += 1
             return
         }
         deliver(device.handle(command), now: now)
+        forgetFreedTransmissions()
     }
 
     package func disconnect() async {
@@ -158,6 +173,12 @@ package actor SimulatedTransport: BLETransport {
     package func reboot() {
         device.reboot()
         loseLink()
+    }
+
+    /// While blocked the link stays up and commands still reach the device, but every frame the device
+    /// sends is lost, as when the phone is out of radio range without the link timing out.
+    package func blockFrames(_ blocked: Bool) {
+        framesBlocked = blocked
     }
 
     /// Ends the stream with `.connectionLost`, as an unexpected link loss.
@@ -237,7 +258,7 @@ package actor SimulatedTransport: BLETransport {
     }
 
     private func push(_ frames: [Data]) {
-        guard let continuation else { return }
+        guard let continuation, !framesBlocked else { return }
         for frame in frames {
             switch continuation.yield(TransportNotification(data: frame, droppedBefore: dropped)) {
             case .enqueued:
@@ -277,6 +298,21 @@ package actor SimulatedTransport: BLETransport {
             delayed.removeAll { $0.due <= current }
             push(due.map(\.data))
         }
+    }
+
+    private func append<Element>(_ element: Element, to log: inout [Element]) {
+        log.append(element)
+        if let logLimit, log.count > logLimit {
+            log.removeFirst(log.count - logLimit)
+        }
+    }
+
+    /// Drops the transmission counts of records the device no longer holds, which it never sends again,
+    /// so the counts stay bounded by the device buffer without changing any fault decision.
+    private func forgetFreedTransmissions() {
+        guard transmissions.count > 2 * device.configuration.bufferCapacity else { return }
+        let held = Set(device.heldRecords.map { RecordKey(bootID: $0.id.bootID, sequence: ReferenceWireFormat.sequence(of: $0.id.recordID) ?? 0) })
+        transmissions = transmissions.filter { held.contains($0.key) }
     }
 
     /// FNV-1a, so boot IDs key the fault generators the same way in every process.

@@ -134,6 +134,7 @@ final class SimulatedDeviceTests: XCTestCase {
         XCTAssertEqual(device.heldRecords, Array(records[2...]))
         XCTAssertEqual(device.status, status(device.bootID, 3 ... 5, 2))
         XCTAssertEqual(device.overwrittenThrough(for: device.bootID), 2)
+        XCTAssertEqual(device.overwrittenRecords, records.prefix(2).map(\.id))
     }
 
     /// Records freed by an ACK leave room, so the next records overwrite nothing.
@@ -144,6 +145,7 @@ final class SimulatedDeviceTests: XCTestCase {
         generate(&device, 3)
         XCTAssertEqual(device.status, status(device.bootID, 4 ... 6))
         XCTAssertNil(device.overwrittenThrough(for: device.bootID))
+        XCTAssertEqual(device.overwrittenRecords, [])
     }
 
     func testTheOverwriteClearsOnlyOnceAnAckReachesIt() throws {
@@ -220,10 +222,12 @@ final class SimulatedDeviceTests: XCTestCase {
         XCTAssertNil(device.overwrittenThrough(for: second))
         XCTAssertEqual(device.status, status(first, 3 ... 3, 2))
 
-        generate(&device, 2)
+        let later = generate(&device, 2)
         XCTAssertEqual(device.overwrittenThrough(for: first), 3)
         XCTAssertEqual(device.overwrittenThrough(for: second), 1)
         XCTAssertEqual(device.status, status(first, nil, 3))
+        XCTAssertEqual(device.overwrittenRecords, (old + [new[0]]).map(\.id))
+        XCTAssertEqual(device.heldRecords, Array(new[1...]) + later)
     }
 
     /// A tombstone's boot clears only with an ACK of its last sequence, and that ACK does not touch the

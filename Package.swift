@@ -10,6 +10,7 @@ let package = Package(
     targets: [
         .target(name: "BLESyncSDK"),
         .target(name: "BLESyncSimulator", dependencies: ["BLESyncSDK"]),
+        .executableTarget(name: "BLESyncDemo", dependencies: ["BLESyncSDK", "BLESyncSimulator"]),
         .testTarget(name: "BLESyncSDKTests", dependencies: ["BLESyncSDK", "BLESyncSimulator"])
     ]
 )

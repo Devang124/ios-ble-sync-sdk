@@ -40,6 +40,18 @@ public actor BLESyncClient {
         )
     }
 
+    /// Uses `transport` and `sleeper` in place of Core Bluetooth and real time, for the simulator and demo.
+    /// Throws as `init(configuration:)`; the service and characteristic UUIDs are not used.
+    package init(configuration: SyncConfiguration, transport: BLETransport, sleeper: Sleeper) throws {
+        try self.init(
+            configuration: configuration,
+            transport: transport,
+            store: FileRecordStore(directory: configuration.storageDirectory),
+            sleeper: sleeper,
+            log: OSLogSink()
+        )
+    }
+
     /// Validates `configuration` before creating its storage directory.
     /// Throws `SyncError.invalidConfiguration` or `SyncError.persistenceFailed`.
     init(configuration: SyncConfiguration, transport: BLETransport, store: RecordStore, sleeper: Sleeper, log: LogSink) throws {

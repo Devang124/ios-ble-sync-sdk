@@ -51,6 +51,8 @@ package struct SimulatedDevice: Sendable {
     /// boot has sent or below what it has had acknowledged, or a cursor that is not a reference cursor.
     /// Repeating the last ACK is not listed.
     package private(set) var ignoredCommands: [DeviceCommand] = []
+    /// Every record overwritten before it was acknowledged, in overwrite order.
+    package private(set) var overwrittenRecords: [BLERecord.ID] = []
 
     /// Returns nil if `configuration` is invalid.
     package init?(configuration: SimulationConfiguration, seed: UInt64) {
@@ -91,6 +93,7 @@ package struct SimulatedDevice: Sendable {
         if buffer.count >= configuration.bufferCapacity {
             let overwritten = buffer.removeFirst()
             boots[overwritten.boot].overwrittenThrough = overwritten.sequence
+            overwrittenRecords.append(overwritten.record.id)
         }
         buffer.append(Held(boot: index, sequence: sequence, record: record))
         guard let streaming, streaming.bootID == boots[index].id, sequence > streaming.sequence else {
