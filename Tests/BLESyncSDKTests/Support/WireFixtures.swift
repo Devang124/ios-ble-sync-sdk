@@ -31,11 +31,11 @@ func fragments(of body: [UInt8], sequence: UInt32, chunkLength: Int) -> [RecordF
 func recordFrames(_ record: BLERecord, chunkLength: Int = 16) -> [Data] {
     let sequence = ReferenceWireFormat.sequence(of: record.id.recordID)!
     return fragments(of: ReferenceWireFormat.encodeRecord(record)!, sequence: sequence, chunkLength: chunkLength)
-        .map(ReferenceWireFormat.encodeFragment)
+        .map { ReferenceWireFormat.encodeFragment($0)! }
 }
 
-func statusFrame(boot: UInt8, available: ClosedRange<UInt32>? = nil) -> Data {
-    ReferenceWireFormat.encodeStatus(DeviceStatus(bootID: bootID(boot), available: available))!
+func statusFrame(boot: UInt8, available: ClosedRange<UInt32>? = nil, overwrittenThrough: UInt32? = nil) -> Data {
+    ReferenceWireFormat.encodeStatus(DeviceStatus(bootID: bootID(boot), available: available, overwrittenThrough: overwrittenThrough))!
 }
 
 func wireCursor(_ sequence: UInt32, boot: UInt8 = 1) -> Data {

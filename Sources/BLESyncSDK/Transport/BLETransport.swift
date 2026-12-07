@@ -9,7 +9,7 @@ import Foundation
 
 /// Hardware-independent BLE link. Implementations: CoreBluetooth (production) and the simulator.
 /// One active connection at a time. Streams finish only with `TransportError`.
-protocol BLETransport: Sendable {
+package protocol BLETransport: Sendable {
     /// Scans while the stream is consumed. Finishing or cancelling iteration stops the scan.
     /// Starting a new discovery finishes the previous discovery stream normally.
     func discoverDevices() -> AsyncThrowingStream<BLEDevice, Error>
@@ -39,15 +39,20 @@ protocol BLETransport: Sendable {
     func disconnect() async
 }
 
-struct TransportNotification: Sendable, Equatable {
-    let data: Data
+package struct TransportNotification: Sendable, Equatable {
+    package let data: Data
     /// Notifications of this connection discarded by the transport's bounded buffer since the
     /// previously delivered one. Drops after the last delivered notification are not observable here.
     /// Not device-side record loss, and never used for correctness decisions.
-    let droppedBefore: Int
+    package let droppedBefore: Int
+
+    package init(data: Data, droppedBefore: Int) {
+        self.data = data
+        self.droppedBefore = droppedBefore
+    }
 }
 
-enum TransportError: Error, Equatable, Sendable {
+package enum TransportError: Error, Equatable, Sendable {
     case bluetoothUnavailable(SyncError.BluetoothUnavailableReason)
     case alreadyConnected
     case notConnected

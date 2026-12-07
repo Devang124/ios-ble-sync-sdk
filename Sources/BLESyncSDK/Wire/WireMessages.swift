@@ -7,20 +7,36 @@
 
 import Foundation
 
-struct RecordFragment: Equatable, Sendable {
-    let sequence: UInt32
-    let index: UInt8
-    let count: UInt8
-    let chunk: [UInt8]
+package struct RecordFragment: Equatable, Sendable {
+    package let sequence: UInt32
+    package let index: UInt8
+    package let count: UInt8
+    package let chunk: [UInt8]
+
+    package init(sequence: UInt32, index: UInt8, count: UInt8, chunk: [UInt8]) {
+        self.sequence = sequence
+        self.index = index
+        self.count = count
+        self.chunk = chunk
+    }
 }
 
-struct DeviceStatus: Equatable, Sendable {
-    let bootID: BootID
+package struct DeviceStatus: Equatable, Sendable {
+    package let bootID: BootID
     /// Sequences the device still holds for `bootID`, or nil if it holds none.
-    let available: ClosedRange<UInt32>?
+    package let available: ClosedRange<UInt32>?
+    /// The last sequence of `bootID` overwritten before it was acknowledged, if the device reports one.
+    /// With `available` nil, every unacknowledged record of the boot was overwritten (a tombstone).
+    package let overwrittenThrough: UInt32?
+
+    package init(bootID: BootID, available: ClosedRange<UInt32>?, overwrittenThrough: UInt32? = nil) {
+        self.bootID = bootID
+        self.available = available
+        self.overwrittenThrough = overwrittenThrough
+    }
 }
 
-enum DeviceCommand: Equatable, Sendable {
+package enum DeviceCommand: Equatable, Sendable {
     case statusRequest
     case ack(cursor: Data)
     /// `nil` asks for everything the device still holds.
@@ -28,9 +44,14 @@ enum DeviceCommand: Equatable, Sendable {
 }
 
 /// A record's place in the device's stream: its boot and its sequence within that boot.
-struct WirePosition: Equatable, Sendable {
-    let bootID: BootID
-    let sequence: UInt32
+package struct WirePosition: Equatable, Sendable {
+    package let bootID: BootID
+    package let sequence: UInt32
+
+    package init(bootID: BootID, sequence: UInt32) {
+        self.bootID = bootID
+        self.sequence = sequence
+    }
 }
 
 /// Why incoming data was rejected. Carries no identifiers or payload bytes, so it is safe to log.
@@ -50,6 +71,8 @@ enum WireFault: Error, Equatable, Sendable {
     case payloadTooLarge
     case recordIDMismatch
     case bootNotEstablished
+    /// A record arrived before a status established where its boot starts.
+    case baselineUnknown
     case unexpectedBoot
     case sequenceGap
     case sequenceExhausted
@@ -67,10 +90,10 @@ enum WireEvent: Equatable, Sendable {
 
 /// Size limits for incoming data. The record limit follows from the payload limit, and
 /// initialization fails unless a maximum-size record can be carried in `maxFragmentCount` frames.
-struct WireLimits: Equatable, Sendable {
-    let maxFrameLength: Int
-    let maxPayloadLength: Int
-    let maxFragmentCount: Int
+package struct WireLimits: Equatable, Sendable {
+    package let maxFrameLength: Int
+    package let maxPayloadLength: Int
+    package let maxFragmentCount: Int
 
     var maxRecordLength: Int { maxPayloadLength + ReferenceWireFormat.maxRecordOverhead }
 
@@ -86,5 +109,5 @@ struct WireLimits: Equatable, Sendable {
         self.maxFragmentCount = maxFragmentCount
     }
 
-    static let reference = WireLimits(maxFrameLength: 244, maxPayloadLength: 1024, maxFragmentCount: 8)!
+    package static let reference = WireLimits(maxFrameLength: 244, maxPayloadLength: 1024, maxFragmentCount: 8)!
 }

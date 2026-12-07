@@ -596,7 +596,7 @@ private struct Harness {
 }
 
 private let answerStatus: @Sendable (DeviceCommand) -> [Data] = {
-    $0 == .statusRequest ? [statusFrame(boot: 1)] : []
+    $0 == .statusRequest ? [statusFrame(boot: 1, available: 1 ... 4)] : []
 }
 
 /// Forwards to `inner`. Can fail recoveries and compactions, hold each commit after it is stored,

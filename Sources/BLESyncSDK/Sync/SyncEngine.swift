@@ -20,6 +20,12 @@ actor SyncEngine {
         var maxPendingEntries = 1_000
         /// Wire faults tolerated after a RESUME before giving up on the connection.
         var maxResyncFaultsWithoutProgress = 32
+        /// Interval of the progress timer: while connected, a status is requested once per interval
+        /// in which nothing was committed and no status arrived.
+        var progressPollNanoseconds: UInt64 = 5_000_000_000
+        /// Polls in a row without a commit, while the device shows pending data or does not answer,
+        /// before the session ends. A session ended this way counts as a failed reconnect attempt.
+        var maxUnproductivePolls = 3
         var reconnectPolicy = ReconnectPolicy.standard
         var wireLimits = WireLimits.reference
     }
@@ -55,6 +61,12 @@ actor SyncEngine {
     private var handshakeDone = false
     private var resyncOutstanding = false
     private var faultsWithoutProgress = 0
+    private var progressTimer: Task<Void, Never>?
+    private var pollGeneration = 0
+    private var unproductivePolls = 0
+    private var statusRequestOutstanding = false
+    private var noProgressEnd = false
+    private var sessionCommitted = false
 
     /// `onItemsCommitted` runs after each successful commit that added a record or loss marker.
     init(
@@ -144,7 +156,7 @@ actor SyncEngine {
                 update(.failed(error))
                 return
             case let .retry(poweredOff):
-                failures = handshakeDone ? 1 : failures + 1
+                failures = handshakeDone && (!noProgressEnd || sessionCommitted) ? 1 : failures + 1
                 guard let delay = configuration.reconnectPolicy.delay(beforeAttempt: failures) else {
                     update(.failed(poweredOff ? .bluetoothUnavailable(.poweredOff) : .reconnectAttemptsExhausted))
                     return
@@ -167,6 +179,10 @@ actor SyncEngine {
         handshakeDone = false
         resyncOutstanding = false
         faultsWithoutProgress = 0
+        unproductivePolls = 0
+        statusRequestOutstanding = false
+        noProgressEnd = false
+        sessionCommitted = false
         receiver = WireReceiver(
             limits: configuration.wireLimits,
             durablePosition: durableCursor.flatMap(ReferenceWireFormat.position(fromCursor:))
@@ -184,13 +200,14 @@ actor SyncEngine {
         } catch {
             end = sessionEnd(for: error)
         }
+        stopProgressTimer()
         if case .stopped = end { return end }
         await transport.disconnect()
         return end
     }
 
     private func sync(_ stream: AsyncThrowingStream<TransportNotification, Error>) async throws -> SessionEnd? {
-        if let end = await send([.statusRequest]) { return end }
+        if let end = await requestStatus() { return end }
         for try await notification in stream {
             for event in receiver.receive(notification) {
                 if let end = await handle(event) { return end }
@@ -232,6 +249,54 @@ actor SyncEngine {
         await transport.disconnect()
     }
 
+    /// Restarts the progress timer; a firing from any earlier arming is ignored.
+    private func armProgressTimer() {
+        pollGeneration += 1
+        progressTimer?.cancel()
+        let session = self.session
+        let generation = pollGeneration
+        let interval = configuration.progressPollNanoseconds
+        progressTimer = Task { [sleeper] in
+            do {
+                try await sleeper.sleep(nanoseconds: interval)
+            } catch {
+                return
+            }
+            await self.progressTimerFired(session: session, generation: generation)
+        }
+    }
+
+    private func stopProgressTimer() {
+        pollGeneration += 1
+        progressTimer?.cancel()
+        progressTimer = nil
+    }
+
+    private func progressTimerFired(session: Int, generation: Int) async {
+        guard session == self.session, generation == pollGeneration, runTask?.isCancelled == false else { return }
+        progressTimer = nil
+        statusRequestOutstanding = false
+        guard unproductivePolls < configuration.maxUnproductivePolls else {
+            log.log(.warning, .sync, "sync_not_progressing", [])
+            noProgressEnd = true
+            await transport.disconnect()
+            return
+        }
+        unproductivePolls += 1
+        armProgressTimer()
+        let current = pollGeneration
+        guard await requestStatus() != nil, session == self.session, current == pollGeneration else { return }
+        noProgressEnd = true
+        await transport.disconnect()
+    }
+
+    /// Sends a status request unless one is still unanswered in this timer interval.
+    private func requestStatus() async -> SessionEnd? {
+        guard !statusRequestOutstanding else { return nil }
+        statusRequestOutstanding = true
+        return await send([.statusRequest])
+    }
+
     // MARK: - Events
 
     private func handle(_ event: WireEvent) async -> SessionEnd? {
@@ -243,6 +308,8 @@ actor SyncEngine {
             return nil
         case let .record(record):
             return await handleRecord(record)
+        case .resyncNeeded(.baselineUnknown):
+            return await requestStatus()
         case .resyncNeeded:
             return await handleFault()
         }
@@ -256,6 +323,13 @@ actor SyncEngine {
         }
         resyncOutstanding = false
         faultsWithoutProgress = 0
+        statusRequestOutstanding = false
+        let durable = durableCursor.flatMap(ReferenceWireFormat.position(fromCursor:))
+        let received = durable?.bootID == status.bootID ? durable?.sequence ?? 0 : 0
+        if status.available?.upperBound ?? status.overwrittenThrough ?? 0 <= received {
+            unproductivePolls = 0
+        }
+        armProgressTimer()
 
         switch ReferenceWireFormat.resumePlan(durableCursor: durableCursor, durableRecord: durableRecord, status: status) {
         case let .continueBoot(cursor):
@@ -309,6 +383,9 @@ actor SyncEngine {
         do {
             let receipt = try await store.commit(contents, deviceCursor: cursor)
             durableCursor = receipt.deviceCursor
+            unproductivePolls = 0
+            sessionCommitted = true
+            armProgressTimer()
             if case let .record(record)? = contents.last {
                 durableRecord = record.id
             } else {

@@ -29,7 +29,7 @@ final class WireReceiverTests: XCTestCase {
         var results: [[WireEvent]] = []
         for chunkLength in [236, 97, 40, 25] {
             var receiver = WireReceiver()
-            results.append(receive(&receiver, [statusFrame(boot: 1)] + records.flatMap { recordFrames($0, chunkLength: chunkLength) }))
+            results.append(receive(&receiver, [statusFrame(boot: 1, available: 1 ... 5)] + records.flatMap { recordFrames($0, chunkLength: chunkLength) }))
         }
         XCTAssertEqual(results.first?.count, 7)
         XCTAssertTrue(results.allSatisfy { $0 == results[0] })
@@ -38,7 +38,7 @@ final class WireReceiverTests: XCTestCase {
     func testStatusOfTheSameBootDoesNotInterruptARecord() {
         var receiver = WireReceiver()
         let frames = recordFrames(wireRecord(1), chunkLength: 10)
-        _ = receive(&receiver, [statusFrame(boot: 1)])
+        _ = receive(&receiver, [statusFrame(boot: 1, available: 1 ... 1)])
         let events = receive(&receiver, [frames[0], statusFrame(boot: 1)] + frames.dropFirst())
         XCTAssertEqual(events, [.status(DeviceStatus(bootID: bootID(1), available: nil)), .record(wireRecord(1))])
     }
@@ -60,7 +60,7 @@ final class WireReceiverTests: XCTestCase {
         var receiver = WireReceiver()
         var corrupted = recordFrames(wireRecord(2), chunkLength: 10)
         corrupted[corrupted.count - 1][9] ^= 0x01
-        let events = receive(&receiver, [statusFrame(boot: 1)] + recordFrames(wireRecord(1)) + corrupted + recordFrames(wireRecord(3)))
+        let events = receive(&receiver, [statusFrame(boot: 1, available: 1 ... 3)] + recordFrames(wireRecord(1)) + corrupted + recordFrames(wireRecord(3)))
         XCTAssertEqual(Array(events.dropFirst(2)), [
             .record(wireRecord(1)), .resyncNeeded(.checksumMismatch), .resyncNeeded(.sequenceGap),
         ])
@@ -84,10 +84,10 @@ final class WireReceiverTests: XCTestCase {
         let frames = recordFrames(wireRecord(8), chunkLength: 10)
         _ = receive(&receiver, [statusFrame(boot: 1), frames[0]])
 
-        let events = receive(&receiver, [statusFrame(boot: 2)] + frames.dropFirst())
+        let events = receive(&receiver, [statusFrame(boot: 2, available: 1 ... 1)] + frames.dropFirst())
         XCTAssertEqual(Array(events.prefix(3)), [
             .bootChanged(previous: bootID(1), current: bootID(2)),
-            .status(DeviceStatus(bootID: bootID(2), available: nil)),
+            .status(DeviceStatus(bootID: bootID(2), available: 1 ... 1)),
             .resyncNeeded(.unexpectedFragment),
         ])
         XCTAssertEqual(receiver.durablePosition, durable)
@@ -95,6 +95,56 @@ final class WireReceiverTests: XCTestCase {
 
         let mixed = receive(&receiver, recordFrames(wireRecord(8)) + recordFrames(wireRecord(1, boot: 2)))
         XCTAssertEqual(mixed, [.resyncNeeded(.unexpectedBoot), .record(wireRecord(1, boot: 2))])
+    }
+
+    func testAStatusHoldingRecordsWithoutAnOverwriteEstablishesTheBaseline() {
+        for (name, status) in [
+            ("empty", statusFrame(boot: 1)),
+            ("overwrite", statusFrame(boot: 1, available: 2 ... 3, overwrittenThrough: 1)),
+            ("tombstone", statusFrame(boot: 1, overwrittenThrough: 1)),
+        ] {
+            var receiver = WireReceiver()
+            let unknown = receive(&receiver, [status] + recordFrames(wireRecord(2)) + recordFrames(wireRecord(1)))
+            XCTAssertEqual(Array(unknown.dropFirst(2)), [.resyncNeeded(.baselineUnknown), .resyncNeeded(.baselineUnknown)], name)
+
+            let events = receive(&receiver, [statusFrame(boot: 1, available: 1 ... 3)] + recordFrames(wireRecord(2)) + recordFrames(wireRecord(1)))
+            XCTAssertEqual(events, [
+                .status(DeviceStatus(bootID: bootID(1), available: 1 ... 3)), .resyncNeeded(.sequenceGap), .record(wireRecord(1)),
+            ], name)
+        }
+    }
+
+    func testMarkLostEstablishesTheBaselineAfterAnOverwriteOrTombstone() {
+        for status in [statusFrame(boot: 1, available: 4 ... 5, overwrittenThrough: 3), statusFrame(boot: 1, overwrittenThrough: 3)] {
+            var receiver = WireReceiver()
+            let tombstone = receive(&receiver, [status])
+            XCTAssertEqual(tombstone.count, 2)
+            XCTAssertFalse(receiver.markLost(through: WirePosition(bootID: bootID(2), sequence: 3)))
+            XCTAssertTrue(receiver.markLost(through: WirePosition(bootID: bootID(1), sequence: 3)))
+            XCTAssertFalse(receiver.markLost(through: WirePosition(bootID: bootID(1), sequence: 3)))
+            XCTAssertEqual(receive(&receiver, recordFrames(wireRecord(3)) + recordFrames(wireRecord(4))), [.record(wireRecord(4))])
+            XCTAssertEqual(receiver.duplicatesDropped, 1)
+        }
+    }
+
+    func testMalformedTombstonesAreRejectedWithoutChangingTheBoot() {
+        var receiver = WireReceiver(durablePosition: WirePosition(bootID: bootID(1), sequence: 2))
+        _ = receive(&receiver, [statusFrame(boot: 1)])
+        let tombstone = [UInt8](statusFrame(boot: 2, overwrittenThrough: 9))
+        for frame in [Array(tombstone.dropLast()), tombstone + [0], Array(tombstone.dropLast(4)) + [0, 0, 0, 0]] {
+            XCTAssertEqual(receiver.receive(notification(Data(frame))), [.resyncNeeded(.malformedFrame)])
+            XCTAssertEqual(receiver.activeBoot, bootID(1))
+        }
+        XCTAssertEqual(receive(&receiver, recordFrames(wireRecord(3))), [.record(wireRecord(3))])
+    }
+
+    func testAStatusAboveTheFirstSequenceWithoutAnOverwriteStartsBelowTheOldest() {
+        var receiver = WireReceiver()
+        let events = receive(&receiver, [statusFrame(boot: 1, available: 11 ... 12)] + recordFrames(wireRecord(11)) + recordFrames(wireRecord(12)))
+        XCTAssertEqual(events, [
+            .bootChanged(previous: nil, current: bootID(1)), .status(DeviceStatus(bootID: bootID(1), available: 11 ... 12)),
+            .record(wireRecord(11)), .record(wireRecord(12)),
+        ])
     }
 
     func testRecordsBeforeStatusAreRejected() {
@@ -105,7 +155,7 @@ final class WireReceiverTests: XCTestCase {
     func testRecordIDMustMatchTheFragmentSequence() throws {
         var receiver = WireReceiver()
         let body = try XCTUnwrap(ReferenceWireFormat.encodeRecord(wireRecord(6)))
-        let frames = fragments(of: body, sequence: 5, chunkLength: 50).map(ReferenceWireFormat.encodeFragment)
+        let frames = fragments(of: body, sequence: 5, chunkLength: 50).map { ReferenceWireFormat.encodeFragment($0)! }
         let events = receive(&receiver, [statusFrame(boot: 1)] + frames)
         XCTAssertEqual(events.last, .resyncNeeded(.recordIDMismatch))
     }
@@ -123,7 +173,7 @@ final class WireReceiverTests: XCTestCase {
             var random = SplitMix64(seed: 0x5EED_0004)
             var receiver = WireReceiver()
             var events: [WireEvent] = []
-            let valid = [statusFrame(boot: 1)] + (1 ... 4).flatMap { recordFrames(wireRecord($0), chunkLength: 8) }
+            let valid = [statusFrame(boot: 1, available: 1 ... 4)] + (1 ... 4).flatMap { recordFrames(wireRecord($0), chunkLength: 8) }
             for _ in 0 ..< 5_000 {
                 var data = valid[Int(random.next() % UInt64(valid.count))]
                 if random.next() % 3 == 0, !data.isEmpty {

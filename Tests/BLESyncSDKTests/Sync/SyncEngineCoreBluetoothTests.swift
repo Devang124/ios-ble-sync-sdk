@@ -96,7 +96,7 @@ final class SyncEngineCoreBluetoothTests: XCTestCase {
         XCTAssertEqual(h.fake.count(.connect(h.peripheral)), 1)
         XCTAssertEqual(h.fake.writes, [])
         XCTAssertTrue(h.log.events.contains("command_too_long"))
-        let backoff = await h.sleeper.requests.filter { $0 != handshakeTimeout && $0 != disconnectTimeout }
+        let backoff = await h.sleeper.requests.filter { $0 != handshakeTimeout && $0 != disconnectTimeout && $0 != pollInterval }
         XCTAssertEqual(backoff, [])
     }
 
@@ -147,6 +147,7 @@ private extension SyncEngineCoreBluetoothTests {
 
 private let handshakeTimeout: UInt64 = 999_000_000_000
 private let disconnectTimeout: UInt64 = 5_000
+private let pollInterval: UInt64 = 777_000_000_000
 
 private struct Harness {
     let peripheral = UUID()
@@ -184,6 +185,7 @@ private struct Harness {
         )
         var configuration = SyncEngine.Configuration()
         configuration.handshakeTimeoutNanoseconds = handshakeTimeout
+        configuration.progressPollNanoseconds = pollInterval
         configuration.reconnectPolicy = ReconnectPolicy(baseDelayNanoseconds: 100, maxDelayNanoseconds: 1_000, maxAttempts: 2)
         engine = SyncEngine(transport: transport, store: store, sleeper: sleeper, log: log, configuration: configuration)
         if !silent {
@@ -211,7 +213,7 @@ private struct Harness {
     }
 
     func answerStatus() {
-        let status = statusFrame(boot: 1)
+        let status = statusFrame(boot: 1, available: 1 ... 1)
         fake.simulation.responder = { ReferenceWireFormat.decodeCommand($0) == .statusRequest ? [status] : [] }
     }
 

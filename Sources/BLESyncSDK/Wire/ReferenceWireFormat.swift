@@ -12,13 +12,17 @@ import Foundation
 ///
 /// Little-endian. One notification carries one frame: `version u8 | type u8 | body`.
 /// - Fragment `0x01`: sequence u32 | index u8 | count u8 | chunk (1+ bytes)
-/// - Status `0x02`: bootID (u8 length, 1-16 bytes) | flag u8 | [oldest u32 | newest u32]
+/// - Status `0x02`: bootID (u8 length, 1-16 bytes) | flag u8 | body. Flag 0: holds none, no body.
+///   Flag 1: oldest u32 | newest u32 | overwrittenThrough u32, the last sequence below oldest overwritten
+///   before it was acknowledged, or 0 if none. Flag 2: last u32, every unacknowledged record through it
+///   overwritten. Reporting overwrites in flag 1 needs firmware support that has not been confirmed.
 /// - Status request `0x81`, ACK `0x82`: cursor (u8 length + bytes),
 ///   RESUME `0x83`: flag u8 | [cursor (u8 length + bytes)]
 /// Record body (reassembled): bootID (u8 length, 1-16 bytes) | recordID u32 | timestamp u64 ms since
 /// 1970 | type u8 | payload (u16 length + bytes) | CRC-32/ISO-HDLC u32 over everything before it.
-/// Record IDs are the sequence; sequences do not wrap within a boot. Cursor: bootID | sequence u32.
-enum ReferenceWireFormat {
+/// Record IDs are the sequence; sequences start at 1 in every boot and do not wrap, so sequence 0 is
+/// invalid in fragments, records, statuses and cursors. Cursor: bootID | sequence u32.
+package enum ReferenceWireFormat {
     static let version: UInt8 = 1
     static let fragmentHeaderLength = 8
     static let maxBootIDLength = 16
@@ -50,26 +54,32 @@ enum ReferenceWireFormat {
 
         switch MessageType(rawValue: type) {
         case .fragment:
-            guard let sequence = reader.uint32(), let index = reader.uint8(), let count = reader.uint8() else {
+            guard let sequence = reader.uint32(), sequence > 0, let index = reader.uint8(), let count = reader.uint8() else {
                 return .failure(.malformedFrame)
             }
             return .success(.fragment(RecordFragment(sequence: sequence, index: index, count: count, chunk: Array(reader.takeRest()))))
         case .status:
             guard let bootID = reader.bootID(), let flag = reader.uint8() else { return .failure(.malformedFrame) }
             var available: ClosedRange<UInt32>?
+            var overwrittenThrough: UInt32?
             switch flag {
             case 0:
-                available = nil
+                break
             case 1:
-                guard let oldest = reader.uint32(), let newest = reader.uint32(), oldest <= newest else {
+                guard let oldest = reader.uint32(), let newest = reader.uint32(), let overwritten = reader.uint32(),
+                      oldest > 0, oldest <= newest, overwritten < oldest else {
                     return .failure(.malformedFrame)
                 }
                 available = oldest ... newest
+                overwrittenThrough = overwritten == 0 ? nil : overwritten
+            case 2:
+                guard let last = reader.uint32(), last > 0 else { return .failure(.malformedFrame) }
+                overwrittenThrough = last
             default:
                 return .failure(.malformedFrame)
             }
             guard reader.isAtEnd else { return .failure(.malformedFrame) }
-            return .success(.status(DeviceStatus(bootID: bootID, available: available)))
+            return .success(.status(DeviceStatus(bootID: bootID, available: available, overwrittenThrough: overwrittenThrough)))
         default:
             return .failure(.unknownMessageType)
         }
@@ -84,7 +94,7 @@ enum ReferenceWireFormat {
 
         var reader = ByteReader(content)
         guard let bootID = reader.bootID(),
-              let sequence = reader.uint32(),
+              let sequence = reader.uint32(), sequence > 0,
               let milliseconds = reader.uint64(),
               let type = reader.uint8(),
               let payloadLength = reader.uint16() else { return .failure(.malformedRecord) }
@@ -100,7 +110,9 @@ enum ReferenceWireFormat {
         return .success((record, sequence))
     }
 
-    static func encodeFragment(_ fragment: RecordFragment) -> Data {
+    /// Returns nil for sequence 0.
+    package static func encodeFragment(_ fragment: RecordFragment) -> Data? {
+        guard fragment.sequence > 0 else { return nil }
         var writer = header(.fragment)
         writer.append(fragment.sequence)
         writer.append(fragment.index)
@@ -109,24 +121,33 @@ enum ReferenceWireFormat {
         return Data(writer.bytes)
     }
 
-    static func encodeStatus(_ status: DeviceStatus) -> Data? {
+    package static func encodeStatus(_ status: DeviceStatus) -> Data? {
         var writer = header(.status)
         guard writer.appendBootID(status.bootID) else { return nil }
-        if let available = status.available {
+        switch (status.available, status.overwrittenThrough) {
+        case (nil, nil):
+            writer.append(UInt8(0))
+        case let (available?, overwritten):
+            guard available.lowerBound > 0, overwritten.map({ $0 > 0 && $0 < available.lowerBound }) ?? true else {
+                return nil
+            }
             writer.append(UInt8(1))
             writer.append(available.lowerBound)
             writer.append(available.upperBound)
-        } else {
-            writer.append(UInt8(0))
+            writer.append(overwritten ?? 0)
+        case let (nil, last?):
+            guard last > 0 else { return nil }
+            writer.append(UInt8(2))
+            writer.append(last)
         }
         return Data(writer.bytes)
     }
 
     /// Returns nil if the record does not fit the reference layout: a 1-16 byte boot ID, a 4-byte
-    /// record ID, a 1-byte type, a payload up to `UInt16.max`, and a whole-millisecond time since 1970.
-    static func encodeRecord(_ record: BLERecord) -> [UInt8]? {
+    /// record ID other than 0, a 1-byte type, a payload up to `UInt16.max`, and a whole-millisecond time since 1970.
+    package static func encodeRecord(_ record: BLERecord) -> [UInt8]? {
         let milliseconds = (record.timestamp.timeIntervalSince1970 * 1000).rounded()
-        guard let sequence = sequence(of: record.id.recordID),
+        guard let sequence = sequence(of: record.id.recordID), sequence > 0,
               record.type.rawValue.count == 1,
               record.payload.count <= Int(UInt16.max),
               milliseconds >= 0, let timestamp = UInt64(exactly: milliseconds) else { return nil }
@@ -139,6 +160,27 @@ enum ReferenceWireFormat {
         writer.bytes += record.payload
         writer.append(CRC32.checksum(writer.bytes))
         return writer.bytes
+    }
+
+    /// The fragment frames that carry `record`, each with at most `chunkLength` bytes of the record body.
+    /// Returns nil if the record cannot be encoded, `chunkLength` is below 1, or more than 255 fragments
+    /// would be needed.
+    package static func recordFrames(for record: BLERecord, chunkLength: Int) -> [Data]? {
+        guard chunkLength >= 1, let sequence = sequence(of: record.id.recordID), let body = encodeRecord(record) else {
+            return nil
+        }
+        let count = body.count / chunkLength + (body.count % chunkLength == 0 ? 0 : 1)
+        guard count <= Int(UInt8.max) else { return nil }
+        var frames: [Data] = []
+        for index in 0 ..< count {
+            let start = index * chunkLength
+            let chunk = Array(body[start ..< start + min(chunkLength, body.count - start)])
+            guard let frame = encodeFragment(RecordFragment(sequence: sequence, index: UInt8(index), count: UInt8(count), chunk: chunk)) else {
+                return nil
+            }
+            frames.append(frame)
+        }
+        return frames
     }
 
     // MARK: - Phone to device
@@ -164,7 +206,7 @@ enum ReferenceWireFormat {
         }
     }
 
-    static func decodeCommand(_ data: Data) -> DeviceCommand? {
+    package static func decodeCommand(_ data: Data) -> DeviceCommand? {
         guard data.count <= maxCommandLength else { return nil }
         let bytes = [UInt8](data)
         var reader = ByteReader(bytes[...])
@@ -195,13 +237,17 @@ enum ReferenceWireFormat {
     // MARK: - Resume rules
 
     /// What to send after a status, under reference rules: a cursor is only ever sent to the boot
-    /// it belongs to, and loss is reported only when the device's own range shows it.
+    /// it belongs to, and loss is reported only when the device's status reports records overwritten
+    /// beyond the durable position. Records missing below the oldest held are otherwise taken as
+    /// acknowledged, possibly by another install or phone, and are not reported.
     enum ResumePlan: Equatable, Sendable {
         /// ACK and RESUME from the durable cursor.
         case continueBoot(cursor: Data)
         /// Commit the loss marker with `cursor`, move the receiver past `through`, then ACK and RESUME.
+        /// `through` also covers any acknowledged records between the loss and the oldest held.
         case recordLoss(DataLossReport, cursor: Data, through: WirePosition)
-        /// No durable cursor for this boot: RESUME(nil) without an ACK.
+        /// No durable cursor for this boot and nothing lost before what the device holds: RESUME(nil)
+        /// without an ACK.
         case requestAll
     }
 
@@ -209,16 +255,23 @@ enum ReferenceWireFormat {
     /// position can also be the end of an earlier reported loss, so the loss report names a record only
     /// when `durableRecord` sits exactly at the durable position; otherwise `lastRecordBeforeLoss` is nil.
     static func resumePlan(durableCursor: Data?, durableRecord: BLERecord.ID?, status: DeviceStatus) -> ResumePlan {
-        guard let durable = durableCursor.flatMap(position(fromCursor:)), durable.bootID == status.bootID,
-              let durableCursor else { return .requestAll }
-        guard let lowest = status.available?.lowerBound, lowest > durable.sequence,
-              lowest - durable.sequence > 1 else { return .continueBoot(cursor: durableCursor) }
-        let through = WirePosition(bootID: durable.bootID, sequence: lowest - 1)
+        let durable = durableCursor.flatMap(position(fromCursor:))
+        let received = durable?.bootID == status.bootID ? durable?.sequence ?? 0 : 0
+        guard let lost = lostThrough(status), lost > received else {
+            guard received > 0, let durableCursor else { return .requestAll }
+            return .continueBoot(cursor: durableCursor)
+        }
+        let through = WirePosition(bootID: status.bootID, sequence: max(lost, (status.available?.lowerBound ?? 1) - 1))
         guard let cursor = cursor(for: through) else { return .requestAll }
-        let lastRecord = durableRecord.flatMap {
-            $0.bootID == durable.bootID && sequence(of: $0.recordID) == durable.sequence ? $0 : nil
+        let lastRecord = durableRecord.flatMap { id in
+            durable.flatMap { id.bootID == $0.bootID && sequence(of: id.recordID) == $0.sequence ? id : nil }
         }
         return .recordLoss(DataLossReport(lastRecordBeforeLoss: lastRecord), cursor: cursor, through: through)
+    }
+
+    /// The last sequence of the status's boot the device reports overwritten before it was acknowledged.
+    static func lostThrough(_ status: DeviceStatus) -> UInt32? {
+        status.overwrittenThrough
     }
 
     /// The cursor for a RESUME after a wire fault: the durable cursor only if it belongs to the active boot.
@@ -230,32 +283,33 @@ enum ReferenceWireFormat {
 
     // MARK: - Cursor and identifiers
 
-    static func cursor(for record: BLERecord) -> Data? {
+    package static func cursor(for record: BLERecord) -> Data? {
         guard let sequence = sequence(of: record.id.recordID) else { return nil }
         return cursor(for: WirePosition(bootID: record.id.bootID, sequence: sequence))
     }
 
-    static func cursor(for position: WirePosition) -> Data? {
+    package static func cursor(for position: WirePosition) -> Data? {
+        guard position.sequence > 0 else { return nil }
         var writer = ByteWriter()
         guard writer.appendBootID(position.bootID) else { return nil }
         writer.append(position.sequence)
         return Data(writer.bytes)
     }
 
-    static func position(fromCursor cursor: Data) -> WirePosition? {
+    package static func position(fromCursor cursor: Data) -> WirePosition? {
         let bytes = [UInt8](cursor)
         var reader = ByteReader(bytes[...])
-        guard let bootID = reader.bootID(), let sequence = reader.uint32(), reader.isAtEnd else { return nil }
+        guard let bootID = reader.bootID(), let sequence = reader.uint32(), sequence > 0, reader.isAtEnd else { return nil }
         return WirePosition(bootID: bootID, sequence: sequence)
     }
 
-    static func recordID(_ sequence: UInt32) -> RecordID {
+    package static func recordID(_ sequence: UInt32) -> RecordID {
         var writer = ByteWriter()
         writer.append(sequence)
         return RecordID(rawValue: Data(writer.bytes))
     }
 
-    static func sequence(of recordID: RecordID) -> UInt32? {
+    package static func sequence(of recordID: RecordID) -> UInt32? {
         let bytes = [UInt8](recordID.rawValue)
         var reader = ByteReader(bytes[...])
         guard let sequence = reader.uint32(), reader.isAtEnd else { return nil }

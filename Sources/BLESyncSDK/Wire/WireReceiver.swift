@@ -47,7 +47,7 @@ struct WireReceiver {
             if status.bootID != sequencer.activeBoot {
                 reassembler.reset()
             }
-            if let change = sequencer.confirmBoot(status.bootID) {
+            if let change = sequencer.confirmBoot(status) {
                 events.append(change)
             }
             events.append(.status(status))
