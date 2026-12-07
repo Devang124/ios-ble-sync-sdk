@@ -206,6 +206,9 @@ actor SyncEngine {
             return .retry(poweredOff: true)
         case let .bluetoothUnavailable(reason):
             return .failed(.bluetoothUnavailable(reason))
+        case .commandTooLong:
+            log.log(.error, .transport, "command_too_long", [])
+            return .failed(.connectionFailed)
         default:
             return .retry(poweredOff: false)
         }

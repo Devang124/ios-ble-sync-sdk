@@ -26,6 +26,20 @@ public actor BLESyncClient {
     /// Processed position at the last successful compaction.
     private var compactedThrough: UInt64 = 0
 
+    /// Validates `configuration` before creating its storage directory. Bluetooth is not used until the
+    /// first discovery or start. Throws `SyncError.invalidConfiguration` or `SyncError.persistenceFailed`.
+    public init(configuration: SyncConfiguration) throws {
+        let sleeper = TaskSleeper()
+        let log = OSLogSink()
+        try self.init(
+            configuration: configuration,
+            transport: CoreBluetoothTransport(configuration: configuration, sleeper: sleeper, log: log),
+            store: FileRecordStore(directory: configuration.storageDirectory),
+            sleeper: sleeper,
+            log: log
+        )
+    }
+
     /// Validates `configuration` before creating its storage directory.
     /// Throws `SyncError.invalidConfiguration` or `SyncError.persistenceFailed`.
     init(configuration: SyncConfiguration, transport: BLETransport, store: RecordStore, sleeper: Sleeper, log: LogSink) throws {

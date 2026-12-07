@@ -328,6 +328,33 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertEqual(h.log.events.filter { $0 == "handshake_timeout" }.count, 2)
     }
 
+    func testCommandTooLongFailsWithoutReconnecting() async throws {
+        let h = try await Harness()
+        await h.transport.failNextSend(with: .commandTooLong)
+        await h.engine.start(device: h.device)
+        await waitUntil { await h.engine.state == .failed(.connectionFailed) }
+
+        let events = await h.transport.events
+        XCTAssertEqual(events, [.connect, .send(.statusRequest), .disconnect])
+        XCTAssertTrue(h.log.events.contains("command_too_long"))
+        let backoff = await h.backoffRequests()
+        XCTAssertEqual(backoff, [])
+
+        await h.engine.start(device: h.device)
+        await waitUntil { await h.transport.events.filter { $0 == .connect }.count == 2 }
+    }
+
+    func testOtherSendFailuresStillReconnect() async throws {
+        let h = try await Harness()
+        await h.transport.failNextSend(with: .connectionFailed)
+        await h.engine.start(device: h.device)
+        await waitUntil { await h.sleeper.pending.contains(100) }
+
+        let state = await h.engine.state
+        XCTAssertEqual(state, .reconnecting(attempt: 1))
+        XCTAssertFalse(h.log.events.contains("command_too_long"))
+    }
+
     // MARK: - Backpressure
 
     func testIntakePausesAfterAcknowledgingTheCommitThatFillsTheBacklog() async throws {
